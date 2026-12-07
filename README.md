@@ -225,8 +225,8 @@ greater than two. Tooth spacing is $`b_r/(n_{\mathrm{teeth}}-1)`$ across the rot
 
 `A_throat_stator` and `A_throat_rotor` are initialized to `None` and are not calculated by `size_turbine`.
 `SupersonicTurbine` supplies these total throat areas within the admitted sector, in m², from its throat sizing and
-blading geometry. The stator uses its uncorrected geometry; the rotor uses BL-corrected geometry for nonsymmetric
-shape when BL calculations are switched on, and otherwise uses uncorrected geometry.
+blading geometry. Both rows use uncorrected geometry for their throat-area calculations, including when rotor BL
+calculations are switched on (sice the flow does not go through thickness displacement zone in BL corrected shape).
 
 `analysis_results_at_design_point["M_r2_ideal_r_real_s_construction"]` is initialized to `None` and remains `None`
 after `size_turbine`, including when resizing a previously constructed design. `SupersonicTurbine.evaluate_design`
@@ -984,8 +984,9 @@ actual flow state; matching the mixed Mach again in the blading calculation woul
 
 `calculate_boundary_layer=False` is enforced for the stator and for symmetric rotors. Nonsymmetric rotors retain the
 user's BL settings, including the blading library's default of `True` when the option is omitted. If BL runs and a
-corrected shape is available, that shape supplies every rotor geometry measurement and both turbine plots; otherwise
-the uncorrected rotor is used. `calculate_aftermixing=False` is enforced for both rows independently of the rotor BL setting.
+corrected shape is available, that shape supplies both turbine plots and all rotor geometry measurements except throat
+area; otherwise the uncorrected rotor is used. `calculate_aftermixing=False` is enforced for both rows independently of
+the rotor BL setting.
 
 For `symmetric_blades=False`, the constructor also enforces these rotor options:
 
@@ -1246,7 +1247,7 @@ A^{\ast}_{\mathrm{total}}=\frac{\dot m_{\mathrm{total}}}{G^{\ast}}.
 ```
 
 This area is stored as `turbine_meanline.A_throat_stator`. The rotor throat calculation follows it, measuring the
-minimum gap <var>w<sub>E</sub></var> between the pressure- and suction-side passage contours at Euler radius.
+minimum gap <var>w<sub>E</sub></var> between the uncorrected pressure- and suction-side passage contours at Euler radius.
 The measurement includes the straight segments joining the contour nodes. Assuming geometrically similar sections
 with $`w(r)=w_Er/R_E`$ and one passage per rotor blade, the admitted rotor throat area is
 

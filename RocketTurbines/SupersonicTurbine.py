@@ -724,14 +724,18 @@ class SupersonicTurbine:
         # Store the total stator throat area required to pass the admitted mass flow.
         turbine_meanline.A_throat_stator = A_throat_stator
 
-        # Measure the narrowest gap between rotor blades.
-        w_Euler = self._calculate_rotor_throat_width(rotor_geometry)
+        # Measure the narrowest gap between uncorrected rotor passage walls, since for BL corrected shape, there is no
+        # flow in the thickness displacement zone
+        w_Euler = self._calculate_rotor_throat_width(rotor_shapes.uncorrected)
         # Assume geometrically similar sections, with throat width proportional to radius: w(r)=w_Euler*r/R_Euler.
         # Integrate this width from hub to tip, then include one passage per blade and the admitted fraction.
         turbine_meanline.A_throat_rotor = (w_Euler * turbine_meanline.no_blades_rotor
                                            * turbine_meanline.admission_fraction
                                            * (turbine_meanline.R_tip**2 - turbine_meanline.R_hub**2)
                                            / (2 * turbine_meanline.R_Euler))
+        # Store the dimensional ideal rotor surface arc radii.
+        turbine_meanline.R_lower_surface = rotor_shapes.uncorrected.lower_surface_radius
+        turbine_meanline.R_upper_surface = rotor_shapes.uncorrected.upper_surface_radius
 
         # Assume identical nozzles in one uniformly pitched admitted sector. Rectangles start at Euler radius
         # and shift radially when required to fit the nozzle in the turbine annulus.
