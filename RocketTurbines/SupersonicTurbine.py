@@ -3,6 +3,7 @@ from .Turbine1D import Turbine1D
 from .TraupelLossModel import TraupelLossModel
 from .RelaxedAitken import solve_with_relaxed_aitken
 import SupersonicTurbineBlading as blading
+from SupersonicTurbineBlading.rotor.rotor_starting import calculate_starting_limit
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy.optimize import brentq
@@ -15,7 +16,7 @@ class SupersonicTurbine:
     def __init__(self, gas: IdealGas, loss_model: TraupelLossModel, Turbine1D_arguments,
                  SupersonicStatorNozzle_arguments, SupersonicRotorBlades_arguments, separation_margin,
                  t_min_stator, t_min_rotor, stator_nozzle_chord_scale=1.0, print_user_warnings=True,
-                 symmetric_blades=False, min_MOC_nozzle_width=5e-3):
+                 symmetric_blades=False, min_MOC_nozzle_width=5e-3, calculate_rotor_starting=False):
         """SupersonicTurbine is the class to represent a supersonic turbine, with consistent meanline design and blading
          shape. It ensures that chord/pitch ratios and other variables used in Turbine1D agrees with the values obtained from
          SupersonicTurbineBlading objects, which in turn also use Turbine1D meanline results. Thus, there is a coupling
@@ -49,6 +50,7 @@ class SupersonicTurbine:
          and flow angles, surface Mach numbers, blade count, radius, speed and leading_edge_thickness_over_total_pitch
          are calculated in this class. Nonsymmetric rotors retain the user's calculate_boundary_layer setting, including
          the library default settings when omitted. Symmetric rotors disable BL. calculate_aftermixing is always False.
+         Rotor calculate_starting is disabled during construction; calculate_rotor_starting controls the final check.
         :param float separation_margin: Flow separation margin, strictly between zero and one. A value of 0.05 reserves
          5% of the Mach interval bounded by Goldman and Scullin's separation limits (NASA TN D-4421, equations (36)-(40)).
         :param float t_min_stator: Minimum true stator metal thickness, m; nonnegative.
@@ -64,6 +66,8 @@ class SupersonicTurbine:
         :param float min_MOC_nozzle_width: Minimum reference width for multiple MOC stator nozzles, m; finite and
          positive. Default 0.005 m. Wider nozzles may violate the minimum metal thickness or overlap; their signed
          t_TE_stator_min_margin must be checked by the engineer or outer optimizer. Single nozzles are unaffected.
+        :param bool calculate_rotor_starting: Run the rotor starting check once after coupling converges. Default False
+         leaves turbine_meanline.started_turbine and analysis_results_at_design_point["M_r1_max_start"] unset.
         :ivar numpy.ndarray x_solution: None until coupling converges; then [stator chord/pitch, rotor chord/pitch,
          rotor TE thickness, stator TE thickness (or single-nozzle admission), rotor_width_to_chord]; thicknesses are
           circumferential projections in m and the ratios are dimensionless.
@@ -184,6 +188,9 @@ class SupersonicTurbine:
         if not isinstance(symmetric_blades, (bool, np.bool_)):
             raise ValueError("symmetric_blades must be a boolean.")
         self.symmetric_blades = bool(symmetric_blades)
+        if not isinstance(calculate_rotor_starting, (bool, np.bool_)):
+            raise ValueError("calculate_rotor_starting must be a boolean.")
+        self.calculate_rotor_starting = bool(calculate_rotor_starting)
 
         # Store dictionaries with Turbine1D, SupersonicRotorBlade and SupersonicStatorNozzle
         # (both from SupersonicTurbineBlading library) input arguments as dictionaries. These can be used to call
@@ -252,6 +259,9 @@ class SupersonicTurbine:
                                   " rotor construction.", UserWarning, stacklevel=2)
                 arguments["calculate_boundary_layer"] = False
             arguments["calculate_aftermixing"] = False
+
+        # Defer the rotor starting check until the meanline and blading coupling has converged.
+        self.SupersonicRotorBlades_arguments["calculate_starting"] = False
 
         # Different inlet/outlet angles can produce excessive rotor TE thickness for unsymmetric blades. To ensure LE
         # and TE circumferential thicknesses mach, switch on the option that vary ideal outlet Mach number used for the
@@ -398,9 +408,25 @@ class SupersonicTurbine:
             bounds=(np.divide(lower, solution_scales), np.divide(upper, solution_scales))))
 
         # Obtain consistent design objects after solution was found
-        x_converged, self.turbine_meanline, self.stator_shape, self.rotor_shape, coefficients = \
+        x_converged, turbine_meanline, stator_shape, rotor_shape, coefficients = \
             calculate_new_solution(x_solution)
 
+        # Check rotor starting only on the final converged geometry and flow state. This is done only now to avoid a
+        # possible failure in these calculations for unconverged design.
+        if self.calculate_rotor_starting:
+            starting_analysis_results = calculate_starting_limit(
+                ideal_inlet_relative_flow_mach=turbine_meanline.analysis_results_at_design_point["M_r1"],
+                lower_surface_relative_flow_mach=rotor_shape.lower_surface_relative_flow_mach,
+                upper_surface_relative_flow_mach=rotor_shape.upper_surface_relative_flow_mach,
+                gamma=rotor_shape.gamma)
+            turbine_meanline.started_turbine_at_design_point = bool(starting_analysis_results.starts_supersonically)
+            turbine_meanline.analysis_results_at_design_point["M_r1_max_start"] = \
+                starting_analysis_results.maximum_starting_ideal_inlet_relative_flow_mach
+
+        # Store the completed design only after all requested calculations succeed.
+        self.turbine_meanline = turbine_meanline
+        self.stator_shape = stator_shape
+        self.rotor_shape = rotor_shape
         # Save solution vector
         self.x_solution = x_converged
         # Save optimality coefficients & thickness margins

@@ -234,6 +234,10 @@ sets it only after rotor blade construction to the `SupersonicRotorBlade.ideal_o
 For symmetric blades this equals `M_r2_ideal_r_real_s`; for nonsymmetric blades it records the outlet Mach obtained
 by LE & TE thickness matching.
 
+`started_turbine` (the flag if the rotor starts) and `analysis_results_at_design_point["M_r1_max_start"]` (maximum
+starting relative inlet Mach number) default to `None` and remain unset by `size_turbine`. `SupersonicTurbine` supplies
+these properties after the meanline/blading coupling converges if `SupersonicTurbine(calculate_rotor_starting=True,...)`.
+
 `R_nozzle` is also initialized to `None` and left unset by `size_turbine`. `SupersonicTurbine` supplies the actual
 stator nozzle exit-centre radius in m.
 
@@ -947,6 +951,7 @@ turbine = SupersonicTurbine(
     stator_nozzle_chord_scale=1.0,
     symmetric_blades=False,  # True uses outlet angle = -inlet angle for rotor shaping
     min_MOC_nozzle_width=5e-3,  # Minimum reference width for multiple MOC nozzles, m
+    calculate_rotor_starting=False,  # Optional starting check after coupling converges
 )
 turbine.couple_meanline_and_blading()
 turbine.print_design_coupling_results()
@@ -964,6 +969,7 @@ The three argument dictionaries are copied during construction. They have the fo
 | `stator_nozzle_chord_scale` | Finite positive multiplier of the measured stator chord; default 1. It can account for an upstream turning section omitted by the nozzle generator.                                                                                                                                                                                                                                |
 | `symmetric_blades` | Boolean, default `False`. When `True`, the rotor outlet angle is the negative inlet angle. When `False`, the blade-row outlet angle is used and LE/TE circumferential thickness matching varies ideal outlet Mach number used for blade construction at fixed angle. The meanline calculation is unchanged; its outlet Mach is an initial estimate for nonsymmetric rotor shaping. |
 | `min_MOC_nozzle_width` | Finite positive minimum reference width in m for multiple MOC stator nozzles; default `5e-3`. If the width calculated from minimum metal thickness is smaller, the nozzle is widened and  `t_TE_stator_min_margin` becomes negative. Single MOC and de Laval nozzles are unaffected.                                                                                               |
+| `calculate_rotor_starting` | Boolean, default `False`. When enabled, run the rotor starting check once after coupling converges and store `turbine_meanline.started_turbine` and `analysis_results_at_design_point["M_r1_max_start"]`. |
 
 For example, the shaping dictionaries can start with
 
@@ -987,6 +993,12 @@ user's BL settings, including the blading library's default of `True` when the o
 corrected shape is available, that shape supplies both turbine plots and all rotor geometry measurements except throat
 area; otherwise the uncorrected rotor is used. `calculate_aftermixing=False` is enforced for both rows independently of
 the rotor BL setting.
+
+Rotor shaping always uses `calculate_starting=False`, so starting is not evaluated during coupling iterations or
+manual `evaluate_design` calls to avoid failure during unconverged iterations. The top-level `calculate_rotor_starting`
+option controls the  post-convergence check for rotor starting. Flag if the rotor can start at design point,
+`started_turbine_at_design_point`, and maximum starting relative Mach number, `M_r1_max_start`, are stored in
+`Turbine1D`; both remain `None` when the option is disabled.
 
 For `symmetric_blades=False`, the constructor also enforces these rotor options:
 

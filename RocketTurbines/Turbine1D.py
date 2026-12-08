@@ -173,6 +173,7 @@ class Turbine1D:
         self.admission_fraction = None # Admission fraction of the turbine stage, -
         self.partial_admission_rotor = None # Type of partial admission rotor, either "free" or "enclosed"
         self.sand_grain_roughness = None # Sound grain equivalent roughness, m
+        self.started_turbine_at_design_point = None # Flag whether rotor can start at the design point
 
         # Analysis results at the design point
         self.analysis_results_at_design_point = {"gas": None, # IdealGas object
@@ -239,6 +240,7 @@ class Turbine1D:
                                                  "M_s1_ideal": None, # Mach number in stationary reference frame
                                                  # assuming ideal expansion at station 1, -
                                                  "M_r1": None, # Mach number in rotary reference frame at station 1, -
+                                                 "M_r1_max_start": None, # Maximum relative inlet Mach for rotor starting, -
                                                  "M_ax_1": None, # Axial Mach number at station 1, -
                                                  "p_2": None, # Static pressure at station 2, Pa
                                                  "p_t2": None, # Total pressure at station 2, Pa
