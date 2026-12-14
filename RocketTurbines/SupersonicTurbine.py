@@ -414,14 +414,21 @@ class SupersonicTurbine:
         # Check rotor starting only on the final converged geometry and flow state. This is done only now to avoid a
         # possible failure in these calculations for unconverged design.
         if self.calculate_rotor_starting:
+            # Select the inlet Mach reference number used by the turbine starting calculations based on if LE correction
+            # is applied or not. This is the Mach number the maximum relative Mach number for turbine starting will be
+            # compared to in order to determine if the turbine starts.
+            M_r1_reference = (rotor_shape.real_inlet_relative_flow_mach
+                            if turbine_meanline.LE_correction_for_starting
+                            else rotor_shape.ideal_inlet_relative_flow_mach)
+            # Call turbine starting calculations and unpack the results
             starting_analysis_results = calculate_starting_limit(
-                ideal_inlet_relative_flow_mach=turbine_meanline.analysis_results_at_design_point["M_r1"],
+                inlet_relative_flow_mach=M_r1_reference,
                 lower_surface_relative_flow_mach=rotor_shape.lower_surface_relative_flow_mach,
                 upper_surface_relative_flow_mach=rotor_shape.upper_surface_relative_flow_mach,
                 gamma=rotor_shape.gamma)
             turbine_meanline.started_turbine_at_design_point = bool(starting_analysis_results.starts_supersonically)
             turbine_meanline.analysis_results_at_design_point["M_r1_max_start"] = \
-                starting_analysis_results.maximum_starting_ideal_inlet_relative_flow_mach
+                starting_analysis_results.maximum_starting_inlet_relative_flow_mach
 
         # Store the completed design only after all requested calculations succeed.
         self.turbine_meanline = turbine_meanline
@@ -702,6 +709,8 @@ class SupersonicTurbine:
                                t_LE_rotor / turbine_meanline.p_rotor}
         # Construct rotor shape
         rotor_shape = blading.SupersonicRotorBlade(**rotor_arguments)
+        # Store the LE-correction setting used to construct the rotor.
+        turbine_meanline.LE_correction_for_starting = rotor_shape.use_leading_edge_entry_correction
         # Record the outlet Mach actually used for rotor blade construction. In case of nonsymmetric blades, it can be
         # different than the one obtained from Turbine1D
         results["M_r2_ideal_r_real_s_construction"] = rotor_shape.ideal_outlet_relative_flow_mach

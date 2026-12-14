@@ -174,6 +174,7 @@ class Turbine1D:
         self.partial_admission_rotor = None # Type of partial admission rotor, either "free" or "enclosed"
         self.sand_grain_roughness = None # Sound grain equivalent roughness, m
         self.started_turbine_at_design_point = None # Flag whether rotor can start at the design point
+        self.LE_correction_for_starting = None # Flag whether rotor starting calculations use the LE-corrected inlet Mach
 
         # Analysis results at the design point
         self.analysis_results_at_design_point = {"gas": None, # IdealGas object

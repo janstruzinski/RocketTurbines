@@ -234,9 +234,12 @@ sets it only after rotor blade construction to the `SupersonicRotorBlade.ideal_o
 For symmetric blades this equals `M_r2_ideal_r_real_s`; for nonsymmetric blades it records the outlet Mach obtained
 by LE & TE thickness matching.
 
-`started_turbine` (the flag if the rotor starts) and `analysis_results_at_design_point["M_r1_max_start"]` (maximum
+`started_turbine_at_design_point` (the flag if the rotor starts) and `analysis_results_at_design_point["M_r1_max_start"]` (maximum
 starting relative inlet Mach number) default to `None` and remain unset by `size_turbine`. `SupersonicTurbine` supplies
 these properties after the meanline/blading coupling converges if `SupersonicTurbine(calculate_rotor_starting=True,...)`.
+`LE_correction_for_starting` (the flag if `M_r1_max_start` is compared to relative inlet Mach number after LE correction
+outlined in `SupersonicTurbineBlading` to determine if turbine starts) also defaults to `None`;
+`SupersonicTurbine.evaluate_design` sets it to the rotor's `use_leading_edge_entry_correction` flag.
 
 `R_nozzle` is also initialized to `None` and left unset by `size_turbine`. `SupersonicTurbine` supplies the actual
 stator nozzle exit-centre radius in m.
@@ -999,6 +1002,10 @@ manual `evaluate_design` calls to avoid failure during unconverged iterations. T
 option controls the  post-convergence check for rotor starting. Flag if the rotor can start at design point,
 `started_turbine_at_design_point`, and maximum starting relative Mach number, `M_r1_max_start`, are stored in
 `Turbine1D`; both remain `None` when the option is disabled.
+The class passes `real_inlet_relative_flow_mach` after LE correction when `LE_correction_for_starting=True`,
+and `ideal_inlet_relative_flow_mach` before LE correction otherwise, to `calculate_starting_limit` as
+`inlet_relative_flow_mach`. Returned `M_r1_max_start` is compared to that inlet Mach number after/before LE correction
+when evaluating if the turbine can start. 
 
 For `symmetric_blades=False`, the constructor also enforces these rotor options:
 
