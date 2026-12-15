@@ -67,10 +67,18 @@ class TurbineMap:
             p_1_estimate, mdot_estimate = x_0[0], x_0[1]
             # Get residual from the stator
             stator_residual, stator_results = ...
+            # Apply turbine starting calculations
+            ...
             # Get residual from the rotor
-            rotor_residual, rotor_results, blade_row_results = ...
-            # Return both residuals
-            return stator_residual, rotor_residual, stator_results, rotor_results, blade_row_results
+            rotor_residual, rotor_results = ...
+            # If unstarted turbine calculations are turned on, get reference state for the rotor as if unstarting did
+            # not happen. In case these are switched off, rotor reference results are the same as rotor results. The
+            # reason reference state is obtained is because it is assumed that for unstarted rotor the entropy rises
+            # stay the same as for the started rotor. Consequently, started rotor reference state is needed for the
+            # TraupelLossModel.
+            _, rotor_results_reference = ...
+            # Return all results
+            return stator_residual, rotor_residual, stator_results, rotor_results, rotor_results_reference
 
         # Solve for p_1 and mdot. In this case, we only get a residual instead of a new estimate, so least_squares is
         # used with Newton scheme as fallback
@@ -79,13 +87,15 @@ class TurbineMap:
         # Verify the solution
 
         # Get remaining results
-        _, _, stator_results, rotor_results, blade_row_results = calculate_mdot_residuals(solution)
+        _, _, stator_results, rotor_results = calculate_mdot_residuals(solution)
 
-        # Pack them into analysis_results and blade_row_results
+        # Pack them into analysis_results
         analysis_results = ...
+        # Calculate blade row results for the rotor after applying delta_s_rotor_additional and pack them into
+        # blade_row_results. Blade row results are always calculated for the reference rotor results.
         blade_row_results = ...
 
-        # Return them
+        # Return all dictionaries with results
         return analysis_results, blade_row_results
 
     def __calculate_nozzle_residual(self):
@@ -99,6 +109,7 @@ class TurbineMap:
          vortex model as MOC blade shaping for supersonic rotor. It calculates vortex strength between rotor blades and
           derives surface Mach numbers from it. """
         M_upper, M_lower = ...
+        return M_upper, M_lower
 
     def sweep_over_PR_and_RPM(self):
         """A method to sweep over given ranges of PR and RPM to obtain off-design point analysis results at each
