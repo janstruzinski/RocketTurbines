@@ -9,100 +9,109 @@ class TurbineMap:
         """A class to analyse Turbine1D object at off-design point, perform sweeps over RPM and PR (pressure ratio)
         and plot turbine corrected massflow vs PR map."""
 
-        # A parameter to store sweep results in the form of a list. First object is meshgrid array with RPM, second one
-        # is meshgrid array with PR, third one is meshgrid array with analysis results at given PR and RPM. Each element
-        # of the last array is a tuple - its first element is a dictionary with the analysis results for the whole
-        # turbine, its second element is a dictionary with the blade row results for the rotor without additional
-        # losses, and the third element stores Traupel loss model analysis results. Consequently, this class follows
-        # the nomenclature and conventions of Turbine1D, including how analysis results are stored
+        # A parameter to store sweep results in the form of a list. First object is meshgrid array with total inlet
+        # temperature, second one is meshgrid array with RPM, third one is meshgrid array with PR, forth one is a
+        # meshgrid array with analysis results at given PR and RPM. Each element of the last array is a tuple - its
+        # first element is a dictionary with the analysis results for the whole turbine, its second element is a
+        # dictionary with the blade row results for the rotor without additional losses, and the third element stores
+        # Traupel loss model analysis results. Consequently, this class follows the nomenclature and conventions of
+        # Turbine1D, including how analysis results are stored
         self.sweep_results = None
 
-    def analyse_turbine(self, turbine: Turbine1D, gas: IdealGas, loss_model: TraupelLossModel, initial_solution, p_0,
-                        t_0, p_downstream, RPM, starting_limit_calculations, unstarted_turbine_calculations,
-                        LE_correction_for_starting=None):
+    def analyse_turbine(self, turbine: Turbine1D, gas: IdealGas, loss_model: TraupelLossModel, initial_solution, p_t0,
+                        t_t0, p_downstream, RPM, starting_limit_calculations, LE_correction_for_starting=None):
         """A method to analyse turbine at off-design operation point."""
 
-        # First calculate available results at station 0
+        # First calculate available results at station 0 and append them to analysis_results dictionary
 
-        # Now define a function that calculates entropy rises through the turbine. This is an outer numerical loop.
-        # At each iteration of this function, an inner numerical loop for matching nozzles - turbine stator and rotor -
-        # is solved in __match_nozzles. It allows to find the state at station 1 and massflow through the turbine.
-        # Consequently, a converged flow for given entropy rise estimates is passed to TraupelLossModel to find another
-        # set of entropy rise estimates. It is desirable for the inner numerical solve to start from its previous
-        # solution to speed up convergence. Consequently, a list is also created to store its solution (p_1 and mdot)
-        # between outer numerical loop iterations.
-        inner_solution = [initial_solution[0], initial_solution[1]]
-        def calculate_entropy_rise(delta_s_initial):
-            # Retrieve the inner solution
-            p_1_initial, mdot_initial = inner_solution[0], inner_solution[1]
-            # Match nozzles to obtain state at station 1 and mdot through the turbine
-            analysis_results, blade_row_results = self.__match_nozzles(...)
-            # Call TraupelLossModel to get new entropy rises and return them
-            delta_s_stator, delta_s_rotor, delta_s_rotor_additional, Traupel_loss_analysis_results = ...
-            return (delta_s_stator, delta_s_rotor, delta_s_rotor_additional, analysis_results, blade_row_results,
-                    Traupel_loss_analysis_results)
+        # There are few possible flow state combinations of choked/unchoked blade rows:
+        # unchoked stator - unchoked rotor, choked stator - unchoked rotor, choked stator - choked rotor and
+        # unchoked stator - choked rotor. For abbreviation, U means unchoked, C means choked, S means stator and
+        # R means rotor. The possible combinations are thus USUR, CSUR, CSCR and USCR. At design point, the subsonic
+        # turbine should be USUR and supersonic impulse turbine should be CSUR. The first solution will be obtained
+        # with these assumed flow states/solution branches. It will be then checked if and blade row should unchoke or
+        # choke. If yes, another solution will be obtained for correct branch, and if needed another solution branch
+        # check will be performed, another solution will be obtained and so on until all flow state combinations are
+        # exhausted or one of them does not converge.
 
-        # Solve for entropy rises with relaxed Aitken
-        delta_s_solution = ...
+        # Determine if turbine object is supersonic impulse or subsonic turbine and choose correct initial solution
+        # branch
+        initial_solution_branch = ...
+
+        # Solve for p_1 and entropy rises with relaxed Aitken for initial solution branch. Use lambda to turn
+        # __calculate_new_state into a function of the type x_1 = f(x_0)
+        solution = ...
+
         # Obtain the remaining analysis results
         _, _, _, analysis_results, blade_row_results, Traupel_loss_analysis_results = \
-            calculate_entropy_rise(delta_s_solution)
-        # Calculate turbine power and efficiencies
+            self.__calculate_new_state(solution, analysis_results, turbine, gas, loss_model, solution_branch)
 
-        # Calculate any missing variables and update analysis results objects
+        # Obtain rotor throat correction factor
+
+        # Start the check-solution loop if the turbine is supersonic impulse. If assumed solution branch does not pass
+        # a check, retry the solution with another branch selected. If any calculation fails to converge or none of the
+        # branches is positively checked, a failure flag is produced.
+
+        # Start the check-solution loop if the turbine is subsonic. If assumed solution branch does not pass
+        # a check, retry the solution with another branch selected. If any calculation fails to converge or none of the
+        # branches is positively checked, a failure flag is produced.
+
+        # Calculate turbine power and efficiencies in case of success.
+
+        # Perform rotor starting check in case the turbine is of impulse supersonic type and the calculation is turned
+        # on
+
+        # Calculate any other missing variables and update analysis results objects in case of success.
         analysis_results = ...
         blade_row_results = ...
         Traupel_loss_analysis_results = ...
-        # Return them
+
+        # In case of failure set all values in analysis_results, blade_row_results or Traupel_loss_analysis_results
+        # to None. The only exception are imposed values - t_t0, p_t0, p_2, RPM and failure flag.
+
+        # Return everything
         return analysis_results, blade_row_results, Traupel_loss_analysis_results
 
-    def __match_nozzles(self, initial_solution, delta_s):
-        """A method to match nozzles. Both stator and rotor in the turbine are nozzles, so turbine analysis is
-         essentially a nozzle matching problem for given boundary conditions and entropy increases through the nozzles.
-         This method contains a numerical loop to find the state at station 1 and massflow through the turbine."""
+    def __calculate_new_state(self, initial_solution, analysis_results, turbine: Turbine1D, gas: IdealGas,
+                              loss_model: TraupelLossModel, solution_branch):
+        """A method to obtain new turbine state (p_1, delta_s_stator, delta_s_rotor, delta_s_rotor_additional) based on
+         the initial estimate of these variables. At convergence, they should be equal. This function has several
+          possible branches, as stator and rotor can be either choked or unchoked. In case the blade row is choked, its
+           downstream flow angle follows from continuity equation. In case it is not choked, it follows from the stored
+            blade angle."""
 
-        # First define a function to get stator and rotor residuals
-        def calculate_mdot_residuals(x_0):
-            # Unpack x_0
-            p_1_estimate, mdot_estimate = x_0[0], x_0[1]
-            # Get residual from the stator
-            stator_residual, stator_results = ...
-            # Apply turbine starting calculations
-            ...
-            # Get residual from the rotor
-            rotor_residual, rotor_results = ...
-            # If unstarted turbine calculations are turned on, get reference state for the rotor as if unstarting did
-            # not happen. In case these are switched off, rotor reference results are the same as rotor results. The
-            # reason reference state is obtained is because it is assumed that for unstarted rotor the entropy rises
-            # stay the same as for the started rotor. Consequently, started rotor reference state is needed for the
-            # TraupelLossModel.
-            _, rotor_results_reference = ...
-            # Return all results
-            return stator_residual, rotor_residual, stator_results, rotor_results, rotor_results_reference
+        # First unpack initial_solution and analysis_results
+        p_1_initial, delta_s_stator_initial, delta_s_rotor_initial, delta_s_rotor_additional =\
+            initial_solution[0], initial_solution[1], initial_solution[2], initial_solution[3]
 
-        # Solve for p_1 and mdot. In this case, we only get a residual instead of a new estimate, so least_squares is
-        # used with Newton scheme as fallback
-        solution = ...
+        # Now calculate state at station 1
 
-        # Verify the solution
+        # Depending on solution_branch, use different formulas to calculate massflow through the nozzle.
+        # In case the branch with choked stator is chosen, calculate it from the throat area.
 
-        # Get remaining results
-        _, _, stator_results, rotor_results = calculate_mdot_residuals(solution)
+        # Calculate rotor inlet state in relative reference frame
 
-        # Pack them into analysis_results
-        analysis_results = ...
-        # Calculate blade row results for the rotor after applying delta_s_rotor_additional and pack them into
-        # blade_row_results. Blade row results are always calculated for the reference rotor results.
+        # Calculate p_1 if the solution branch with unchoked rotor is assumed
+        p_1 = ...
+        # Calculate p_1 if the solution branch with choked rotor is assumed
+        p_1 = ...
+        # Calculate remaining results to update the rotor blade_row_results
         blade_row_results = ...
+        # Calculate mixed out state at station 2 that includes additional rotor losses
 
-        # Return all dictionaries with results
-        return analysis_results, blade_row_results
+        # Calculate any other remaining variables and update analysis_results
 
-    def __calculate_nozzle_residual(self):
-        """A method that allows to analyse the nozzle (which is either a stator or a rotor) and calculate its massflow
-         residual from given upstream and downstream boundary conditions and flow through the turbine."""
-        mdot_nozzle = ...
-        return mdot_nozzle
+        # Create turbine_geometry dictionary
+        turbine_geometry = ...
+        # Pass them to Traupel loss model and obtain results
+        delta_s_stator, delta_s_rotor, delta_s_rotor_additional, Traupel_loss_analysis_results = \
+            loss_model.calculate_entropy_increase(self, analysis_results, turbine_geometry, blade_row_results)
+
+        # Assemble obtained solution
+        solution = [p_1, delta_s_stator, delta_s_rotor, delta_s_rotor_additional]
+
+        # Return solution and all dictionaries with results
+        return solution, analysis_results, blade_row_results, Traupel_loss_analysis_results
 
     def __calculate_surface_Mach(self):
         """A method to find surface Mach numbers of the rotor blade at off-design point. This method uses the same
@@ -111,11 +120,11 @@ class TurbineMap:
         M_upper, M_lower = ...
         return M_upper, M_lower
 
-    def sweep_over_PR_and_RPM(self):
-        """A method to sweep over given ranges of PR and RPM to obtain off-design point analysis results at each
-        combination of PR and RPM."""
+    def sweep_over_Tt0_PR_RPM(self):
+        """A method to sweep over given ranges of inlet total temperature, PR and RPM to obtain off-design point
+         analysis results at each combination of these variables."""
 
-        # Create a meshgrid of PR and RPM combinations
+        # Create a meshgrid of t_0, PR and RPM combinations
 
         # Iterate over them
 
