@@ -23,6 +23,7 @@ class TurbineMap:
         """A method to analyse turbine at off-design operation point."""
 
         # First calculate available results at station 0 and append them to analysis_results dictionary
+        analysis_results = ...
 
         # There are few possible flow state combinations of choked/unchoked blade rows:
         # unchoked stator - unchoked rotor, choked stator - unchoked rotor, choked stator - choked rotor and
@@ -44,9 +45,9 @@ class TurbineMap:
 
         # Obtain the remaining analysis results
         _, _, _, analysis_results, blade_row_results, Traupel_loss_analysis_results = \
-            self.__calculate_new_state(solution, analysis_results, turbine, gas, loss_model, solution_branch)
+            self.__calculate_new_state(solution, analysis_results, turbine, gas, loss_model, initial_solution_branch)
 
-        # Obtain rotor throat correction factor
+        # Obtain rotor throat area correction factor
 
         # Start the check-solution loop if the turbine is supersonic impulse. If assumed solution branch does not pass
         # a check, retry the solution with another branch selected. If any calculation fails to converge or none of the
@@ -59,7 +60,7 @@ class TurbineMap:
         # Calculate turbine power and efficiencies in case of success.
 
         # Perform rotor starting check in case the turbine is of impulse supersonic type and the calculation is turned
-        # on
+        # on. Again, do this only for successful calculations.
 
         # Calculate any other missing variables and update analysis results objects in case of success.
         analysis_results = ...
@@ -88,6 +89,8 @@ class TurbineMap:
 
         # Depending on solution_branch, use different formulas to calculate massflow through the nozzle.
         # In case the branch with choked stator is chosen, calculate it from the throat area.
+
+        # In case the branch with unchoked stator is chosen, calculate it from the state at station 1.
 
         # Calculate rotor inlet state in relative reference frame
 
@@ -120,17 +123,41 @@ class TurbineMap:
         M_upper, M_lower = ...
         return M_upper, M_lower
 
-    def sweep_over_Tt0_PR_RPM(self):
+    def sweep_over_Tt0_PR_RPM(self, turbine: Turbine1D, gas: IdealGas, loss_model: TraupelLossModel,
+                              p_downstream, starting_limit_calculations, LE_correction_for_starting=None,
+                              no_threads=None):
         """A method to sweep over given ranges of inlet total temperature, PR and RPM to obtain off-design point
          analysis results at each combination of these variables."""
 
         # Create a meshgrid of t_0, PR and RPM combinations
 
-        # Iterate over them
+        # The process of sweeping over the operating points is as follows. For the first t_t0,
+        # the process starts at PR and RPM closest to design point. After solving for this point, two threads start
+        # then sweeping along PR for that RPM curve and solving these operating points - one thread increases PR and
+        # another decreases PR. Two more threads start working up and down RPM values for that initial PR value.
+        # Once, these anchor points on new RPM curves are solved, two new threads start working up and down PR values
+        # like for initial RPM curve. For the initial operating point, on-design point values are
+        # used as initial solution. Then, for the next operating points, solution for the closest PR values
+        # at the same RPM is used as initial solution. If there is no such converged solution, solution for closest
+        # PR value at the closest RPM is used instead as initial solution. To help convergence, if the solution for the
+        # next operating point fails, the PR or RPM step is halved up to 8 times. The next operating point is then
+        # reached with smaller steps, through intermediate solutions, which can be used as initial values for the next
+        # points. These intermediate points are not stored in the sweep results. After sweep results are obtained for
+        # the first t_t0, algorithm repeats the whole procedure for another t_t0, and so on.
+
+        # Iterate over operating points.
 
         # Assemble sweep results
+
+        # To solve previously unconverged points, another sweep is performed. For given t_t0, this sweep iterates over
+        # the boundary of unconverged region and uses closest converged solution as initial solution. After resolving
+        # this boundary, the sweep uses it as initial solution for another set of unconverged points and so on, until
+        # all unconverged points were swept over again. Multithreading is again used. After this sweep is performed for
+        # the first t_t0, it is again performed for another t_t0, and so on.
+
         self.sweep_results = ...
 
-    def plot_turbine_map(self):
-        """A method to plot corrected massflow vs PR turbine map from stored sweep results."""
+    def plot_turbine_map(self, sweep_results, eta_type, plot_unstarted_regions, plot_choked_rotor, plot_choked_stator,
+                         plot_unchoked_stator):
+        """A method to plot corrected massflow, power and efficiency against PR from stored or given sweep results."""
         ...
