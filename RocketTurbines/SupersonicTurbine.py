@@ -771,6 +771,8 @@ class SupersonicTurbine:
         # Store the dimensional ideal rotor surface arc radii.
         turbine_meanline.R_lower_surface = rotor_shapes.uncorrected.lower_surface_radius
         turbine_meanline.R_upper_surface = rotor_shapes.uncorrected.upper_surface_radius
+        # Store the upper-to-lower vortex radius ratio used to calculate the C correction coefficient.
+        turbine_meanline.rotor_R_ratio = turbine_meanline.R_upper_surface / turbine_meanline.R_lower_surface
 
         # Assume identical nozzles in one uniformly pitched admitted sector. Rectangles start at Euler radius
         # and shift radially when required to fit the nozzle in the turbine annulus.

@@ -138,6 +138,8 @@ class Turbine1D:
         self.R_nozzle = None # Stator nozzle exit-centre radius, m
         self.R_lower_surface = None # Rotor lower (pressure) surface arc radius at Euler radius, m
         self.R_upper_surface = None # Rotor upper (suction) surface arc radius at Euler radius, m
+        self.rotor_R_ratio = None # Rotor vortex radius ratio R_upper_surface/R_lower_surface used for C correction
+        # coefficient for throat capacity and rotor starting calculations , -
         self.D_nozzle_throat = None # Single de Laval nozzle throat diameter, m
         self.D_nozzle_exit = None # Single de Laval nozzle exit diameter, m
         self.w_nozzle_throat = None # Single MOC nozzle throat opening, m
