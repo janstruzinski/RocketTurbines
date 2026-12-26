@@ -146,7 +146,7 @@ class Turbine1D:
         self.w_nozzle_exit = None # Single MOC nozzle circumferential exit width, m
         self.h_nozzle_throat = None # Single MOC nozzle throat height, m
         self.h_nozzle_exit = None # Single MOC nozzle exit height, m
-        self.A_nozzle_exit = None # Total stator nozzle exit area, m^2
+        self.A_exit_stator = None # Total stator exit area perpendicular to the flow direction, m^2
         self.l_stator = None  # Stator blade/nozzle radial length, m
         self.l_rotor = None # Rotor blade radial length, m
         self.A_throat_stator = None # Total stator throat area, m^2

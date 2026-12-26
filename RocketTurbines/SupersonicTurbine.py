@@ -949,11 +949,11 @@ class SupersonicTurbine:
             turbine_meanline.h_nozzle_throat = H_nozzle
             turbine_meanline.w_nozzle_exit = w_nozzle
             turbine_meanline.h_nozzle_exit = H_nozzle
-            turbine_meanline.A_nozzle_exit = no_nozzles * w_nozzle * H_nozzle
+            turbine_meanline.A_exit_stator = no_nozzles * w_nozzle * H_nozzle
         else:
             turbine_meanline.D_nozzle_throat = D_throat
             turbine_meanline.D_nozzle_exit = D_nozzle
-            turbine_meanline.A_nozzle_exit = no_nozzles * np.pi * D_nozzle ** 2 / 4
+            turbine_meanline.A_exit_stator = no_nozzles * np.pi * D_nozzle ** 2 / 4
 
         # Now pack all the results and return them
         # Use the stator TE thickness residual for multiple nozzles and the admission fraction residual for one nozzle.
