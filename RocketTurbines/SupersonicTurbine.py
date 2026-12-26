@@ -778,7 +778,7 @@ class SupersonicTurbine:
         # and shift radially when required to fit the nozzle in the turbine annulus.
         # Ellipses are centred at the annulus mean radius. Normal metal thickness uses the meanline flow outlet angle,
         # which can be assumed to be equal to the outlet blade angle.
-        count = turbine_meanline.no_blades_stator
+        no_nozzles = turbine_meanline.no_blades_stator
         R_hub, R_tip, R_Euler = turbine_meanline.R_hub, turbine_meanline.R_tip, turbine_meanline.R_Euler
         R_mean = turbine_meanline.R_mean
         angle = results["alpha_1"]
@@ -791,7 +791,7 @@ class SupersonicTurbine:
                             "fluid": self.SupersonicTurbineBlading_Fluid,
                             "upstream_total_temperature": results["T_t0"],
                             "upstream_total_pressure": results["p_t0"],
-                            "trailing_edge_thickness": meanline_arguments["t_TE_stator"] if count > 1 else 0.}
+                            "trailing_edge_thickness": meanline_arguments["t_TE_stator"] if no_nozzles > 1 else 0.}
         contour = stator_arguments["contour_method"]
         if contour not in ("moc", "conical"):
             raise ValueError("contour_method must be 'moc' or 'conical' (de Laval).")
@@ -799,7 +799,7 @@ class SupersonicTurbine:
         # Now separate procedures outlined at the top of this method can be followed to shape nozzles in the stator and
         # determine all remaining margins, residuals and optimality coefficients
         # If MOC stator nozzles are used
-        if contour == "moc" and count > 1:
+        if contour == "moc" and no_nozzles > 1:
             # First calculate width for exactly the required minimum thickness at the hub tangent line.
             # Adjacent reference inner corners are separated by 2*R_hub*sin(delta/2) - w_nozzle*cos(delta/2).
             w_nozzle_reference = (2 * R_hub * np.sin(delta / 2) - t_TE_stator_min) / np.cos(delta / 2)
@@ -813,7 +813,7 @@ class SupersonicTurbine:
             # Get stator blade chord (from shape uncorrected for BL)
             stator_chord = self._calculate_nozzle_chord(stator_shape) * self.stator_nozzle_chord_scale
             # Calculate throat height from total throat area, reference width and the number of nozzles
-            H_nozzle = A_throat_stator / (count * stator_shape.dimensional_shapes.uncorrected.throat_width)
+            H_nozzle = A_throat_stator / (no_nozzles * stator_shape.dimensional_shapes.uncorrected.throat_width)
             # Calculate height optimality factor for MOC nozzle exit
             height_optimality = H_nozzle - H_max
             # Place the nozzle at Euler radius first. If for calculated height it crosses the tip radius,
@@ -872,9 +872,9 @@ class SupersonicTurbine:
                 stator_chord / turbine_meanline.p_stator - meanline_arguments["chord_over_pitch_stator"]
 
         # Follow the procedure if multiple da Laval nozzles are used
-        elif count > 1:
+        elif no_nozzles > 1:
             # First calculate throat diameter based on total throat area and number of nozzles
-            D_throat = np.sqrt(4 * A_throat_stator / (count * np.pi))
+            D_throat = np.sqrt(4 * A_throat_stator / (no_nozzles * np.pi))
             # Now calculate stator shape and dimensions. Use isentropic outlet Mach number at station 1 from Turbine1D,
             # as SupersonicStatorNozzle requires ideal value.
             stator_shape = blading.SupersonicStatorNozzle(**{**stator_arguments, "reference_length": D_throat})
@@ -949,13 +949,15 @@ class SupersonicTurbine:
             turbine_meanline.h_nozzle_throat = H_nozzle
             turbine_meanline.w_nozzle_exit = w_nozzle
             turbine_meanline.h_nozzle_exit = H_nozzle
+            turbine_meanline.A_nozzle_exit = no_nozzles * w_nozzle * H_nozzle
         else:
             turbine_meanline.D_nozzle_throat = D_throat
             turbine_meanline.D_nozzle_exit = D_nozzle
+            turbine_meanline.A_nozzle_exit = no_nozzles * np.pi * D_nozzle ** 2 / 4
 
         # Now pack all the results and return them
         # Use the stator TE thickness residual for multiple nozzles and the admission fraction residual for one nozzle.
-        fourth_residual = t_TE_stator_residual if count > 1 else admission_fraction_residual
+        fourth_residual = t_TE_stator_residual if no_nozzles > 1 else admission_fraction_residual
         # All five components are obtained minus assumed; rotor manufacturing margins are informational only.
         residuals = np.array([stator_chord_pitch_ratio_residual, rotor_chord_pitch_ratio_residual, t_TE_rotor_residual,
                               fourth_residual, rotor_width_to_chord_residual])
