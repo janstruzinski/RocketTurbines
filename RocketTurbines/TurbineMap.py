@@ -324,7 +324,8 @@ class TurbineMap:
                                 turbine: Turbine1D, gas: IdealGas, loss_model: TraupelLossModel,
                                 solution_scales, solution_bounds):
         """Check converged solution branch. If its assumptions are not validated, solve untried branches until one
-         passes or all are exhausted.
+         passes or all are exhausted. For each stator branch, solve and check the unchoked rotor before selecting
+          the choked rotor.
 
         :param str solution_branch: Branch code of the converged solution: USUR, CSUR, CSCR or USCR. U means
          unchoked, C means choked, S means stator and R means rotor.
@@ -435,6 +436,12 @@ class TurbineMap:
                 # remaining_solution_branches (which must be nonempty since 'not remaining_solution_branches' is False).
                 # At this point, only one solution branch remains in ether list, so the first entry is selected.
                 next_solution_branch = (adjacent_solution_branches or remaining_solution_branches)[0]
+
+            # Solve and check the unchoked rotor for the selected stator branch before trying its choked rotor.
+            # Apply this order both when choking checks select the next branch and when avoiding an already tried branch.
+            unchoked_rotor_solution_branch = next_solution_branch[:2]+"UR"
+            if (next_solution_branch[2] == "C" and unchoked_rotor_solution_branch not in tried_solution_branches):
+                next_solution_branch = unchoked_rotor_solution_branch
 
             # Solve the new branch from the original initial solution. Propagate numerical failures so
             # the existing failure handler in analyse_turbine stops the operating point analysis without trying another
@@ -795,7 +802,8 @@ class TurbineMap:
         # Define a function that calculates massflow per passage using the vortex model.
         def calculate_vortex_massflow(vortex_strength):
             # Integrate across the vortex section and multiply by the rotor blade span.
-            massflow_per_span, _ = quad(calculate_mass_flux, R_upper, R_lower, epsabs=0., epsrel=1e-8)
+            massflow_per_span, _ = quad(lambda radius: calculate_mass_flux(radius, vortex_strength), R_upper, R_lower,
+                                        epsabs=0., epsrel=1e-8)
             return turbine.l_rotor * massflow_per_span
 
         # On this branch every local Mach is at least one, so integrated massflow decreases as vortex_strength increases.
@@ -807,8 +815,8 @@ class TurbineMap:
 
         # Match the effective passage massflow, then obtain each surface Mach number from the velocity at the stored
         # radius of the surface.
-        vortex_strength = toms748(lambda strength: calculate_vortex_massflow(strength)-mdot_passage,
-            vortex_strength_min, vortex_strength_max, xtol=1e-6*vortex_strength_min, rtol=1e-6)
+        vortex_strength = toms748(lambda vortex_strength: calculate_vortex_massflow(vortex_strength) - mdot_passage,
+                                  vortex_strength_min, vortex_strength_max, xtol=1e-6*vortex_strength_min, rtol=1e-6)
         # Obtain velocities and temperatures at the rotor blade surfaces
         surface_velocities = vortex_strength / np.array([R_upper, R_lower])
         surface_temperatures = T_tr1 - surface_velocities**2 / (2 * gas.Cp)
