@@ -3,6 +3,7 @@ from .Turbine1D import Turbine1D
 from .TraupelLossModel import TraupelLossModel
 from .RelaxedAitken import solve_with_relaxed_aitken
 import numpy as np
+from scipy.integrate import quad
 from scipy.optimize import least_squares, toms748
 from SupersonicTurbineBlading import calculate_leading_edge_entry_conditions
 from SupersonicTurbineBlading.gas_dynamics import isentropic_area_ratio
@@ -454,36 +455,209 @@ class TurbineMap:
          the initial estimate of these variables. At convergence, they should be equal. This function has several
           possible branches, as stator and rotor can be either choked or unchoked. In case the blade row is choked, its
            downstream flow angle follows from continuity equation. In case it is not choked, it follows from the stored
-            blade angle."""
+            blade angle.
+
+        :param array_like initial_solution: Estimates of p_1 (Pa), delta_s_stator, delta_s_rotor and
+         delta_s_rotor_additional (J/(kg K)).
+        :param dict analysis_results: Known inlet total conditions, outlet static pressure, rotor speed,
+         C_rotor and entropy_fraction_at_rotor_throat for this trial.
+        :param Turbine1D turbine: Turbine object with fixed geometry and stored on-design sizing results.
+        :param IdealGas gas: IdealGas object with a model of the working gas.
+        :param TraupelLossModel loss_model: Loss model used to calculate the three updated entropy rises.
+        :param str solution_branch: Fixed branch code: USUR, CSUR, CSCR or USCR.
+        :return: Updated solution vector, trial analysis results, blade-row results and Traupel loss results.
+         The trial flow uses initial_solution; the returned vector is the next estimate for the numerical solver.
+        :rtype: tuple[list, dict, dict, dict]
+        :raises ValueError: If the trial entropy rises and pressures leave an infeasible temperature or velocity triangle.
+        """
 
         # First unpack initial_solution and analysis_results
         p_1_initial, delta_s_stator_initial, delta_s_rotor_initial, delta_s_rotor_additional =\
             initial_solution[0], initial_solution[1], initial_solution[2], initial_solution[3]
 
+        # Retrieve the imposed conditions and fixed outlet angles. Use the admitted annulus area for continuity;
+        # A_exit_stator describes the physical nozzle exit and is used only by the stator branch check.
+        p_t0, T_t0, p_2 = analysis_results["p_t0"], analysis_results["T_t0"], analysis_results["p_2"]
+        h_t0, u = gas.Cp * T_t0, analysis_results["u"]
+        A_flow = turbine.admission_fraction * np.pi * (turbine.R_tip**2 - turbine.R_hub**2)
+        design_analysis_results = turbine.analysis_results_at_design_point
+        alpha_1_reference = design_analysis_results["alpha_1"]
+        beta_2_blade_reference = turbine.blade_row_results_at_design_point["beta_2_blade"]
+        critical_massflow_parameter = np.sqrt(gas.gamma / gas.R) * (2 / (gas.gamma + 1))**(
+            (gas.gamma + 1) / (2 * (gas.gamma - 1)))
+
         # Now calculate state at station 1
+        # Apply the assumed stator entropy rise between its inlet total state and p_1_initial. Conservation of
+        # total enthalpy then determines v_1.
+        T_1 = T_t0 * np.exp((gas.R * np.log(p_1_initial / p_t0) + delta_s_stator_initial) / gas.Cp)
+        h_1 = gas.Cp * T_1
+        rho_1 = gas.calculate_density(p_1_initial, T_1)
+        v_1_squared = 2 * (h_t0 - h_1)
+        # Reject a trial state without positive available stator outlet kinetic energy, as in Turbine1D.
+        if not np.isfinite(v_1_squared) or v_1_squared <= 0:
+            raise ValueError("Stator pressure and entropy rise leave no finite, positive outlet speed.")
+        v_1 = np.sqrt(v_1_squared)
 
         # Depending on solution_branch, use different formulas to calculate massflow through the nozzle.
         # In case the branch with choked stator is chosen, calculate it from the throat area.
-
+        if solution_branch[0] == "C":
+            mdot = turbine.A_throat_stator * p_t0 / np.sqrt(T_t0) * critical_massflow_parameter
         # In case the branch with unchoked stator is chosen, calculate it from the state at station 1.
+        else:
+            mdot = A_flow * rho_1 * v_1 * np.cos(alpha_1_reference)
+
+        # Obtain alpha_1 from continuity. For an unchoked stator this recovers alpha_1_reference; for a choked
+        # stator it allows the effective flow inter-row angle to change while carrying the throat massflow.
+        v_1_axial = mdot / (A_flow * rho_1)
+        v_1_tangential_squared = v_1_squared - v_1_axial**2
+        roundoff_tolerance = 10 * np.finfo(float).eps * max(v_1_squared, v_1_axial**2)
+        # Reject infinite v_1_tangential_squared or negative v_1_tangential_squared (but allow some roundoff tolerance
+        # like done in Turbine1D so that value which is essentially zero is not rejected).
+        if not np.isfinite(v_1_tangential_squared) or v_1_tangential_squared < -roundoff_tolerance:
+            raise ValueError("Stator continuity requires an axial velocity greater than the outlet speed.")
+        # Retrieve the magnitude of v_1_tangential with the correct sign, while avoiding error due to some small
+        # roundoff.
+        v_1_tangential = np.copysign(np.sqrt(max(0., v_1_tangential_squared)), alpha_1_reference)
+        alpha_1 = np.atan2(v_1_tangential, v_1_axial)
 
         # Calculate rotor inlet state in relative reference frame
+        w_1_tangential = v_1_tangential - u
+        w_1 = np.hypot(v_1_axial, w_1_tangential)
+        beta_1 = np.atan2(w_1_tangential, v_1_axial)
+        T_tr1 = T_1 + w_1**2 / (2 * gas.Cp)
 
         # Calculate p_1 if the solution branch with unchoked rotor is assumed
-        p_1 = ...
+        # At the fixed beta_2_blade_reference, continuity gives w_2_blade = w_2_blade_over_T_2_blade*T_2_blade.
+        # Substitute this into conservation of rothalpy at constant radius and solve the quadratic equation for
+        # outlet temperature. Evaluate its positive root (while avoiding large subtraction error), then use the
+        # nonisentropic expansion equation to calculate the new p_1.
+        if solution_branch[2] == "U":
+            w_2_blade_over_T_2_blade = mdot * gas.R / (A_flow * p_2 * np.cos(beta_2_blade_reference))
+            T_2_blade_required = 2 * T_tr1 / (1 + np.sqrt(
+                1 + 2 * w_2_blade_over_T_2_blade**2 * T_tr1 / gas.Cp))
+            p_1 = p_2 * (T_1 / T_2_blade_required)**(gas.Cp / gas.R) * np.exp(delta_s_rotor_initial / gas.R)
+
         # Calculate p_1 if the solution branch with choked rotor is assumed
-        p_1 = ...
+        # Invert the choked massflow relation for relative inlet total pressure. Then obtain inlet static pressure, with
+        # the assumption that only entropy_fraction_at_rotor_throat fraction of aerodynamic rotor entropy is generated
+        # up to the throat; additional rotor losses are applied downstream of the blade row.
+        else:
+            p_tr1 = (mdot * np.sqrt(T_tr1) / ((1 - analysis_results["C_rotor"]) * turbine.A_throat_rotor
+                * critical_massflow_parameter)
+                * np.exp(analysis_results["entropy_fraction_at_rotor_throat"] * delta_s_rotor_initial / gas.R))
+            p_1 = p_tr1 * (T_1 / T_tr1)**(gas.Cp / gas.R)
+
         # Calculate remaining results to update the rotor blade_row_results
-        blade_row_results = ...
-        # Calculate mixed out state at station 2 that includes additional rotor losses
+        # Use p_1_initial to reconstruct the current blade-row outlet at p_2 with aerodynamic entropy alone.
+        # The updated p_1 above is used only in the returned solution vector.
+        T_2_blade = T_1 * np.exp((gas.R * np.log(p_2 / p_1_initial) + delta_s_rotor_initial) / gas.Cp)
+
+        # Calculate mixed out state at station 2 that includes additional rotor losses. Constant-radius rothalpy fixes
+        # the mixed-out relative speed, and continuity fixes its axial component, as in the Turbine1D stage calculation.
+        # From these, a tangential component can be calculated.
+        T_2 = T_2_blade * np.exp(delta_s_rotor_additional / gas.Cp)
+        h_2 = gas.Cp * T_2
+        rho_2 = gas.calculate_density(p_2, T_2)
+        w_2_squared = 2 * gas.Cp * (T_tr1 - T_2)
+        w_2_axial = mdot / (A_flow * rho_2)
+        w_2_tangential_squared = w_2_squared - w_2_axial**2
+        # Reject an infeasible mixed-out velocity triangle while allowing for some roundoff error at zero relative
+        # tangential velocity.
+        roundoff_tolerance = 10 * np.finfo(float).eps * max(abs(w_2_squared), w_2_axial**2)
+        if not np.isfinite(w_2_tangential_squared) or w_2_tangential_squared < -roundoff_tolerance:
+            raise ValueError("Mixed-out continuity requires an axial velocity greater than the relative outlet speed.")
+        # Use the stored mixed-out tangential velocity direction for the loss model evaluation. Calculate remaining
+        # velocities and angles.
+        w_2_tangential = np.copysign(np.sqrt(max(0., w_2_tangential_squared)), design_analysis_results["beta_2"])
+        w_2 = np.hypot(w_2_axial, w_2_tangential)
+        v_2_tangential = u + w_2_tangential
+        v_2 = np.hypot(w_2_axial, v_2_tangential)
+        alpha_2 = np.atan2(v_2_tangential, w_2_axial)
+        beta_2 = np.atan2(w_2_tangential, w_2_axial)
+        h_t2 = h_2 + v_2**2 / 2
 
         # Calculate any other remaining variables and update analysis_results
+        # Store the initial entropies with their corresponding flow state, rather than the updated entropies returned
+        # by the loss model. Conservation of rothalpy also makes h_t0-h_t2 equal to u times the change in absolute
+        # tangential velocity.
+        delta_h_t = h_t0 - h_t2
+        total_entropy_rise = delta_s_stator_initial + delta_s_rotor_initial + delta_s_rotor_additional
+        h_1_ideal = h_1 * np.exp(-delta_s_stator_initial / gas.Cp)
+        h_2_ideal = h_2 * np.exp(-total_entropy_rise / gas.Cp)
+        h_t2_ideal = h_t2 * np.exp(-total_entropy_rise / gas.Cp)
+        # Express incidence in Traupel's convention: actual angle minus design angle is
+        # (pi/2-beta_1)-(pi/2-beta_1_design).
+        incidence = design_analysis_results["beta_1"] - beta_1
+        analysis_results.update(gas=gas, loss_model=loss_model, mdot_total=mdot, h_t0=h_t0, h_t1=h_t0,
+            p_1=p_1_initial, T_1=T_1, h_1=h_1, rho_1=rho_1,
+            p_t1=p_t0 * np.exp(-delta_s_stator_initial / gas.R),
+            v_1=v_1, w_1=w_1, theta_1=v_1_axial / u,
+            T_2=T_2, h_2=h_2, rho_2=rho_2, h_t2=h_t2,
+            p_t2=p_2 * (h_t2 / h_2)**(gas.Cp / gas.R),
+            v_2=v_2, w_2=w_2, theta_2=w_2_axial/u, delta_h_t=delta_h_t,
+            psi_tt=delta_h_t / u**2, psi_tt_ideal=(h_t0 - h_t2_ideal) / u**2,
+            R_h_tt=(h_1 - h_2) / delta_h_t, R_h_tt_ideal=(h_1_ideal - h_2_ideal) / (h_t0 - h_t2_ideal),
+            delta_s_stator=delta_s_stator_initial, delta_s_rotor=delta_s_rotor_initial,
+            delta_s_rotor_additional=delta_s_rotor_additional,
+            alpha_1=alpha_1, beta_1=beta_1, alpha_2=alpha_2, beta_2=beta_2,
+            alpha_1_deg=np.degrees(alpha_1), beta_1_deg=np.degrees(beta_1),
+            alpha_2_deg=np.degrees(alpha_2), beta_2_deg=np.degrees(beta_2),
+            incidence=incidence, incidence_deg=np.degrees(incidence))
 
-        # Create turbine_geometry dictionary
-        turbine_geometry = ...
-        # Pass them to Traupel loss model and obtain results
+        # Reuse Turbine1D's station 0 calculation and reference properties at design point.
+        analysis_results = turbine._calculate_inlet_velocity(analysis_results)
+        analysis_results["psi_ss_ideal_design"] = design_analysis_results["psi_ss_ideal_design"]
+        analysis_results = turbine._Turbine1D__calculate_blade_rows_outlet_velocities(analysis_results)
+        # Complete the aerodynamic blade-row results with the same reconstruction as used by Turbine1D. This uses
+        # the trial station 1 and p_2, without additional rotor losses, and supplies the rotor blade row inputs to
+        # Traupel loss model.
+        blade_row_results = turbine._Turbine1D__calculate_blade_row_flow_state(analysis_results)
+        analysis_results.update(zeta_stator_Denton=T_2*delta_s_stator_initial/(h_t0-h_1),
+            zeta_rotor_Denton=2*T_2*(delta_s_rotor_initial+delta_s_rotor_additional)/analysis_results["w_2"]**2)
+
+        # Create turbine_geometry dictionary by reading the stored geometry
+        turbine_geometry = vars(turbine).copy()
+
+        # Pass all dictionaries to Traupel loss model and obtain results from it
         delta_s_stator, delta_s_rotor, delta_s_rotor_additional, Traupel_loss_analysis_results = \
-            loss_model.calculate_entropy_increase(self, analysis_results, turbine_geometry, blade_row_results)
+            loss_model.calculate_entropy_increase(analysis_results, turbine_geometry, blade_row_results)
+
+        # The mixed-out relative tangential velocity sign does not affect the enthalpy loss calculated by the Traupel
+        # loss model, but it affects entropy increases calculated from them. Consequently, delta_h_loss_rotor_additional
+        # obtained in Traupel_loss_analysis_results will be used to select the mixed-out relative tangential velocity
+        # sign using the work balance. At constant radius, h_t2-h_t2_blade = u*(w_2_tangential-w_2_blade_tangential).
+        # Keeping the blade outlet angle sign could exclude the positive (mixed out flow) tangnetial
+        # velocity solutions. w_2_tangential with correct sign will be then used to update the velocities and angles
+        # and call calculate_entropy_increase again, which should return correct entropy increases. Other results from
+        # Traupel loss model remain the same.
+        w_2_blade_tangential = blade_row_results["w_2_blade"] * np.sin(blade_row_results["beta_2_blade"])
+        w_2_tangential_required = (w_2_blade_tangential
+            + Traupel_loss_analysis_results["delta_h_loss_rotor_additional"] / u)
+        # Check whether the work balance requires the opposite relative tangential direction. np.signbit returns
+        # True for a negative sign, so unequal results mean w_2_tangential_required and w_2_tangential have
+        # opposite signs. Require w_2_tangential_squared > 0 because reversing zero velocity has no effect.
+        # If both conditions hold, select the other sign allowed by the same velocity triangle, then update the
+        # absolute outlet state, work coefficients and entropy rises to use that direction.
+        if np.signbit(w_2_tangential_required) != np.signbit(w_2_tangential) and w_2_tangential_squared > 0:
+            # Reverse only the mixed-out whirl sign; temperature, density, axial velocity and relative speed stay
+            # fixed by the initial entropy and rothalpy. Update the absolute outlet state and its work coefficients.
+            w_2_tangential = -w_2_tangential
+            v_2_tangential = u + w_2_tangential
+            v_2 = np.hypot(w_2_axial, v_2_tangential)
+            alpha_2 = np.atan2(v_2_tangential, w_2_axial)
+            beta_2 = np.atan2(w_2_tangential, w_2_axial)
+            h_t2 = h_2 + v_2**2 / 2
+            delta_h_t = h_t0 - h_t2
+            h_t2_ideal = h_t2 * np.exp(-total_entropy_rise / gas.Cp)
+            analysis_results.update(v_2=v_2, h_t2=h_t2, p_t2=p_2 * (h_t2 / h_2)**(gas.Cp / gas.R),
+                alpha_2=alpha_2, beta_2=beta_2, alpha_2_deg=np.degrees(alpha_2), beta_2_deg=np.degrees(beta_2),
+                delta_h_t=delta_h_t, psi_tt=delta_h_t / u**2, psi_tt_ideal=(h_t0 - h_t2_ideal) / u**2,
+                R_h_tt=(h_1 - h_2) / delta_h_t, R_h_tt_ideal=(h_1_ideal - h_2_ideal) / (h_t0 - h_t2_ideal))
+            analysis_results = turbine._Turbine1D__calculate_blade_rows_outlet_velocities(analysis_results)
+            # Recalculate the entropy update with the selected absolute outlet kinetic energy. The aerodynamic
+            # blade-row state and the additional work loss remain the same, but their conversion to entropy changes.
+            delta_s_stator, delta_s_rotor, delta_s_rotor_additional, Traupel_loss_analysis_results = \
+                loss_model.calculate_entropy_increase(analysis_results, turbine_geometry, blade_row_results)
 
         # Assemble obtained solution
         solution = [p_1, delta_s_stator, delta_s_rotor, delta_s_rotor_additional]
@@ -557,8 +731,86 @@ class TurbineMap:
     def __calculate_surface_Mach(self, turbine: Turbine1D, gas: IdealGas, p_tr1, T_tr1, mdot, LE_correction):
         """A method to find surface Mach numbers of the rotor blade at off-design point. This method uses the same
          vortex model as MOC blade shaping for supersonic rotor. It calculates vortex strength between rotor blades and
-          derives surface Mach numbers from it. """
-        M_rotor_upper_surface, M_rotor_lower_surface = ...
+          derives surface Mach numbers from it. It assumes that by the time the flow arrives in the vortex region of
+           the blade, the impact of incidence is negligable.
+
+        :param Turbine1D turbine: Turbine object with dimensional rotor surface radii, blade span, blade count,
+         admission fraction, total pitch and leading-edge thickness.
+        :param IdealGas gas: IdealGas object with a model of the working gas.
+        :param float p_tr1: Rotor inlet total pressure in the relative frame, Pa.
+        :param float T_tr1: Rotor inlet total temperature in the relative frame, K.
+        :param float mdot: Actual total turbine massflow, kg/s.
+        :param bool LE_correction: Boolean whether the starting analysis uses the finite-thickness LE entry correction.
+         Selects the effective massflow convention associated with that choice in on-design sizing.
+        :return: Upper- and lower-surface relative Mach numbers, respectively.
+        :rtype: tuple[float, float]
+        :raises ValueError: If no fully supersonic vortex state carries the supplied effective massflow.
+        """
+
+        # This method will reconstruct a shock-free vortex on the rotor blade surface radii. The flow velocity velocity
+        # is vortex_strength/R, and its temperature follows from the relative inlet total enthalpy. Isentropic pressure
+        # then gives local density. Integratating rho*w over the radial section between the two rotor blade surfaces
+        # allows to recover massflow per blade span. Comparing it to actual massflow then allows to obtain the
+        # vortex_strength and derive Mach numbers at the rotor blade surfaces.
+
+        # First obtain rotor blade surface radii
+        R_upper, R_lower = turbine.R_upper_surface, turbine.R_lower_surface
+
+        # Convert total turbine massflow to the effective massflow of one admitted passage. Without LE correction,
+        # on-design sizing uses the upstream state directly over the open pitch, so retain (1-t_LE/p) multiplier for
+        # off-design analysis as well. This correction affects only the vortex estimate. The actual turbine massflow is
+        # unchanged.
+        mdot_passage = mdot / (turbine.admission_fraction * turbine.no_blades_rotor)
+        if not LE_correction:
+            mdot_passage *= 1 - turbine.t_LE_rotor / turbine.p_rotor
+
+        # Bound vortex_strength on the wholly supersonic vortex branch. At the lower bound the slower lower surface
+        # flow is sonic. At the upper bound the faster upper surface flow approaches zero static temperature.
+        sonic_velocity = np.sqrt(2 * gas.gamma * gas.R * T_tr1 / (gas.gamma + 1))
+        vortex_strength_min = R_lower * sonic_velocity
+        vortex_strength_max = R_upper * np.sqrt(2 * gas.Cp * T_tr1) * (1 - 1e-12)
+        if vortex_strength_min >= vortex_strength_max:
+            raise ValueError("The rotor surface radii admit no fully supersonic vortex flow.")
+
+        # Calculate the relative inlet total density used throughout the vortex section.
+        rho_tr1 = gas.calculate_density(p_tr1, T_tr1)
+
+        # Calculate one passage's massflow for a trial vortex_strength. Writing density as a temperature ratio avoids
+        # division by the small static temperature near the vortex_strength_max.
+
+        # Define a function that calculates local mass flux for the given radius and vortex strength. This function
+        # will be integrated over R for some assumed vortex_strength and multiplies by the blade span to return a
+        # massflow per passage. This massflow will be then iteratively compared with actual massflow in order to find
+        # correct vortex_strength.
+        def calculate_mass_flux(radius, vortex_strength):
+            velocity = vortex_strength / radius
+            temperature_ratio = 1 - velocity ** 2 / (2 * gas.Cp * T_tr1)
+            density = rho_tr1 * temperature_ratio ** (gas.Cp / gas.R - 1)
+            return density * velocity
+
+        # Define a function that calculates massflow per passage using the vortex model.
+        def calculate_vortex_massflow(vortex_strength):
+            # Integrate across the vortex section and multiply by the rotor blade span.
+            massflow_per_span, _ = quad(calculate_mass_flux, R_upper, R_lower, epsabs=0., epsrel=1e-8)
+            return turbine.l_rotor * massflow_per_span
+
+        # On this branch every local Mach is at least one, so integrated massflow decreases as vortex_strength increases.
+        # Reject a massflow outside this interval.
+        massflow_max = calculate_vortex_massflow(vortex_strength_min)
+        massflow_min = calculate_vortex_massflow(vortex_strength_max)
+        if not massflow_min <= mdot_passage <= massflow_max:
+            raise ValueError("No fully supersonic vortex flow carries the effective rotor passage massflow.")
+
+        # Match the effective passage massflow, then obtain each surface Mach number from the velocity at the stored
+        # radius of the surface.
+        vortex_strength = toms748(lambda strength: calculate_vortex_massflow(strength)-mdot_passage,
+            vortex_strength_min, vortex_strength_max, xtol=1e-6*vortex_strength_min, rtol=1e-6)
+        # Obtain velocities and temperatures at the rotor blade surfaces
+        surface_velocities = vortex_strength / np.array([R_upper, R_lower])
+        surface_temperatures = T_tr1 - surface_velocities**2 / (2 * gas.Cp)
+        # Obtain Mach numbers there and return them
+        M_rotor_upper_surface, M_rotor_lower_surface = surface_velocities / np.sqrt(
+            gas.gamma * gas.R * surface_temperatures)
         return M_rotor_upper_surface, M_rotor_lower_surface
 
     def sweep_over_Tt0_PR_RPM(self, turbine: Turbine1D, gas: IdealGas, loss_model: TraupelLossModel,
