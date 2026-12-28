@@ -353,6 +353,9 @@ class TurbineMap:
         C_rotor = known_analysis_results["C_rotor"]
         entropy_fraction_at_rotor_throat = known_analysis_results["entropy_fraction_at_rotor_throat"]
 
+        # Allow numerical uncertainty at the choking boundaries.
+        branch_tolerance = 1e-5
+
         # Calculate critical backpressure at which choked stator will unchoke. It is assumed that flow through stator
         # is isentropic.
         stator_exit_area_ratio = turbine.A_exit_stator / turbine.A_throat_stator
@@ -376,10 +379,11 @@ class TurbineMap:
 
             # Calculate choked stator massflow with the assumption of isentropic flow.
             mdot_ch_stator = turbine.A_throat_stator * p_t0 / np.sqrt(t_t0) * critical_massflow_parameter
-            # Select a choked stator if p_1 is below p_cr_exit_stator or if the massflow through unchoked
-            # stator in the converged solution is higher than mdot_ch_stator
-            stator_choked = (analysis_results["p_1"] <= p_cr_exit_stator
-                or (solution_branch[0] == "U" and analysis_results["mdot_total"] >= mdot_ch_stator))
+            # Select a choked stator if p_1 is below p_cr_exit_stator within tolerance or if the massflow through
+            # an unchoked stator exceeds its choked capacity by more than the tolerance.
+            stator_choked = (analysis_results["p_1"] <= p_cr_exit_stator * (1 + branch_tolerance)
+                or (solution_branch[0] == "U"
+                    and analysis_results["mdot_total"] > mdot_ch_stator * (1 + branch_tolerance)))
 
             # Calculate choked rotor massflow from its relative inlet total state. This calculation can take into
             # account entropy rise up to the throat through entropy_fraction_at_rotor_throat. If it is zero, it is
@@ -389,8 +393,8 @@ class TurbineMap:
             mdot_ch_rotor = ((1 - C_rotor) * turbine.A_throat_rotor * p_tr1 / np.sqrt(T_tr1)
                 * np.exp(-entropy_fraction_at_rotor_throat * analysis_results["delta_s_rotor"] / gas.R)
                 * critical_massflow_parameter)
-            # Choose choked rotor if the massflow through it is higher or equal to mdot_ch_rotor
-            rotor_choked = analysis_results["mdot_total"] >= mdot_ch_rotor
+            # Choose a choked rotor if its massflow reaches the choked capacity within tolerance.
+            rotor_choked = analysis_results["mdot_total"] >= mdot_ch_rotor * (1 - branch_tolerance)
 
             # Change the solution branch for the stator first if stator or both blade rows assumptions are violated.
             if stator_choked != (solution_branch[0] == "C"):
