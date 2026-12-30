@@ -2,6 +2,16 @@ from .IdealGas import IdealGas
 from .Turbine1D import Turbine1D
 from .TraupelLossModel import TraupelLossModel
 from .RelaxedAitken import solve_with_relaxed_aitken
+from .RelaxedNewton import solve_with_relaxed_newton
+import os
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from copy import deepcopy
+from threading import Lock, local
+import matplotlib.pyplot as plt
+from matplotlib.collections import PolyCollection
+from matplotlib.colors import ListedColormap
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
 import numpy as np
 from scipy.integrate import quad
 from scipy.optimize import least_squares, toms748
@@ -25,7 +35,7 @@ class TurbineMap:
         self.sweep_results = None
 
     def analyse_turbine(self, turbine: Turbine1D, gas: IdealGas, loss_model: TraupelLossModel, initial_solution, p_t0,
-                        t_t0, p_downstream, RPM, starting_limit_calculations, LE_correction_for_starting=None,
+                        t_t0, p_downstream, RPM, starting_limit_check, LE_correction_for_starting=None,
                         entropy_fraction_at_rotor_throat=0):
         """A method to analyse turbine at off-design operation point. It solves for inter-row pressure and the three
          entropy rises for given total inlet conditions, RPM and static downstream pressure. The method selects the
@@ -40,7 +50,7 @@ class TurbineMap:
         :param float t_t0: Inlet total temperature, K.
         :param float p_downstream: Outlet static pressure p_2, Pa.
         :param float RPM: Rotor speed in rotations per minute, 1/min.
-        :param bool starting_limit_calculations: Boolean whether supersonic rotor starting check is performed.
+        :param bool starting_limit_check: Boolean whether supersonic rotor starting check is performed.
         :param bool or None LE_correction_for_starting: Boolean whether LE correction should be applied for rotor
          starting check. Default None uses the same choice as stored in passed Turbine1D object.
         :param float entropy_fraction_at_rotor_throat: Fraction of aerodynamic rotor entropy at its throat, [0, 1].
@@ -50,6 +60,84 @@ class TurbineMap:
         :rtype: tuple[dict, dict, dict]
         :raises ValueError: If boundary conditions, rotor throat entropy fraction or initial solution are invalid.
         """
+
+        # Off-design analysis logic diagram:
+        #  TurbineMap.analyse_turbine
+        #    |
+        #    +--> Validate imposed conditions, throat entropy fraction and initial_solution
+        #    |      Invalid input --> raise ValueError before the numerical solve
+        #    |      initial_solution=None --> use the stored on-design solution
+        #    |      x = [p_1, delta_s_stator, delta_s_rotor, delta_s_rotor_additional]
+        #    |      Prepare solution scales, bounds and result dictionaries
+        #    |
+        #    +--> Select initial_solution_branch from the stored on-design M_s1
+        #    |      M_s1 > 1 --> CSUR; otherwise --> USUR
+        #    |      C/U = choked/unchoked; S/R = stator/rotor
+        #    |
+        #    +--> __solve_solution_branch(initial_solution_branch, initial_solution, ...)
+        #    |      |
+        #    |      +--> FIXED-BRANCH ITERATIONS ---------------------------------------------+
+        #    |      |      calculate_new_solution(x)                                         |
+        #    |      |        |                                                              |
+        #    |      |        v                                                              |
+        #    |      |      __calculate_new_state(x, ..., solution_branch)                    |
+        #    |      |        +--> Stator state from p_1 and trial delta_s_stator             |
+        #    |      |        +--> Shared mdot and stator outlet angle from its assumed branch |
+        #    |      |        +--> Rotor inlet velocity triangle and relative total temperature|
+        #    |      |        +--> Rotor outlet and updated p_1 from its assumed branch       |
+        #    |      |        +--> Turbine1D._calculate_inlet_velocity                        |
+        #    |      |        +--> Turbine1D.__calculate_blade_rows_outlet_velocities          |
+        #    |      |        +--> Turbine1D.__calculate_blade_row_flow_state                  |
+        #    |      |        +--> TraupelLossModel.calculate_entropy_increase                |
+        #    |      |        |      Return three updated entropy rises and loss results      |
+        #    |      |        +--> Correct mixed-out whirl sign and reevaluate losses if needed|
+        #    |      |        +--> Return F(x), analysis_results, blade_row_results,            |
+        #    |      |                   Traupel_loss_analysis_results                        |
+        #    |      |        |                                                              |
+        #    |      |        v                                                              |
+        #    |      |      Fixed-point update F(x); residual for fallback solvers = F(x)-x ---+
+        #    |      |
+        #    |      +--> solve_with_relaxed_aitken from initial_solution
+        #    |      |      Failure or rejected result --> least_squares (dogbox) from best Aitken estimate
+        #    |      |      Failure or rejected result --> solve_with_relaxed_newton from initial_solution
+        #    |      |      check_solution validates bounds, finite values and residuals after each solver
+        #    |      |      All solvers fail --> operating-point failure handler below
+        #    |      +--> Return converged solution vector x
+        #    |
+        #    +--> __calculate_new_state(solution, ...) --> flow, blade-row and loss result dictionaries
+        #    +--> Set C_rotor: calculate_starting_flow_reduction for supersonic geometry; otherwise zero
+        #    |
+        #    +--> __check_solution_branch ----------------------------------------------------+
+        #    |      Check choking assumptions on the converged state                         |
+        #    |        +--> Stator: critical back pressure and choked massflow                 |
+        #    |        +--> Rotor: choked massflow with C_rotor and throat entropy fraction    |
+        #    |      Assumptions satisfied?                                                   |
+        #    |        +--> Yes: return accepted branch, three result dictionaries, None       |
+        #    |        +--> No: select an untried branch; change stator first if both disagree |
+        #    |               Solve/check the unchoked rotor first for each stator branch     |
+        #    |               __solve_solution_branch from the SAME original initial_solution |
+        #    |                 --> __calculate_new_state --> repeat choking checks -----------+
+        #    |      Numerical failure --> stop this operating point immediately
+        #    |      All combinations rejected --> return failure_reason; no combination is retried
+        #    |
+        #    +--> Accepted branch: calculate shaft power and isentropic/polytropic efficiencies
+        #    +--> Supersonic geometry AND starting_limit_check AND M_r1 > 1?
+        #    |      +--> Yes: __check_turbine_starting
+        #    |      |           +--> __calculate_surface_Mach --> upper/lower surface Mach numbers
+        #    |      |           +--> calculate_leading_edge_entry_conditions if LE correction is selected
+        #    |      |           +--> calculate_starting_limit --> starting-limit result
+        #    |      |           +--> Return starting_analysis_results with flag, limit and surface Mach numbers
+        #    |      |           Diagnostic failure --> None fields and starting_analysis_message
+        #    |      +--> No: starting fields remain None
+        #    |      Starting diagnostics leave the converged meanline flow unchanged
+        #    +--> Store converged=True, branch flags, corrected massflow and pressure ratios
+        #    |
+        #    +--> Operating-point failure handler (numerical failure or rejected branch combinations)
+        #    |      Set calculated entries in all three result dictionaries to None
+        #    |      Retain imposed conditions, converged=False and failure_reason
+        #    |
+        #    +--> Return (analysis_results, blade_row_results, Traupel_loss_analysis_results)
+        #           The same tuple structure is returned for converged and handled failed operating points
 
         # Check the imposed conditions before solving: expansion requires p_t0 > p_downstream, and the total
         # temperature, pressures and RPM must be finite and positive. Reject invalid inputs.
@@ -184,7 +272,7 @@ class TurbineMap:
                 starting_analysis_message=None)
             # Check rotor starting only for supersonic geometry, if requested, and if supersonic rotor
             # inlet Mach is above 1. Otherwise, related fields in the analysis_results will be None.
-            if supersonic_turbine and starting_limit_calculations and analysis_results["M_r1"] > 1:
+            if supersonic_turbine and starting_limit_check and analysis_results["M_r1"] > 1:
                 starting_analysis_results = self.__check_turbine_starting(
                     turbine, gas, analysis_results, LE_correction_for_starting)
             # Append the starting analysis results to the turbine analysis results.
@@ -230,7 +318,7 @@ class TurbineMap:
                                 solution_scales, solution_bounds):
         """Solve a flow through turbine for a fixed solution branch from the initial estimates. Numerical solver uses
          relaxed Aitken iterations, with SciPy least_squares as fallback. least_squares uses the best Aitken iteration
-          as a starting point.
+          as a starting point. If it also fails, relaxed Newton starts from the original initial solution.
 
         :param str solution_branch: Fixed branch code: USUR, CSUR, CSCR or USCR. U means unchoked, C means choked,
          S means stator and R means rotor.
@@ -275,6 +363,29 @@ class TurbineMap:
                 best_scaled_residual_norm = scaled_residual_norm
             return calculated_solution
 
+        # Define a short function that returns residuals (calculated minus assumed pressure and entropy
+        # rises). least_squares and relaxed Newton fallback will use it.
+        def calculate_solution_residual(solution_estimate):
+            return np.subtract(calculate_new_solution(solution_estimate), solution_estimate)
+
+        # Define a function that applies physical and residual checks to the solution given by a numerical solver. A failed
+        # check triggers the fallback to the next solver. Failure of all solvers ensures that solution branch is
+        # not validated based on faulty results. It also ensures that another solution branch is not tried out.
+        def check_solution(solution):
+            # Check that each solver returned a finite pressure within its allowed range and nonnegative
+            # entropy rises.
+            if (not np.all(np.isfinite(solution)) or np.less_equal(solution[0], 0) or np.greater(solution[0], p_t0)
+                    or np.any(np.less(solution[1:], 0))):
+                raise RuntimeError("Numerical solve for the inter-row pressure and entropy rises returned nonfinite"
+                                   " values, an invalid pressure or negative entropy rises.")
+            # Confirm that each dimensional residual is below 1e-3, as least_squares only performs convergence check
+            solution_residual = calculate_solution_residual(solution)
+            if (not np.all(np.isfinite(solution_residual))
+                    or np.any(np.greater_equal(np.abs(solution_residual), 1e-3))):
+                raise RuntimeError("Numerical solve for the inter-row pressure and entropy rises has invalid or"
+                                   f" excessive residuals: {solution_residual}; each absolute value must be below"
+                                   " 1e-3 Pa for pressure and 1e-3 J/(kg K) for entropy.")
+
         # Try bounded relaxed Aitken with the relaxation factors, dimensional tolerance and iteration limit
         # used for the entropy solve in Turbine1D. x_scale affects relaxation, not the residual tolerance.
         try:
@@ -282,39 +393,31 @@ class TurbineMap:
                 solve_with_relaxed_aitken(calculate_new_solution, initial_solution.copy(), initial_relaxation=0.3,
                                           min_relaxation=0.05, max_relaxation=3., bounds=solution_bounds,
                                           x_scale=solution_scales, xtol=1e-3, maxiter=300)
+            check_solution(solution)
 
         # If Aitken fails, try least_squares with the same bounds and variable scales.
         except (ValueError, RuntimeError, ArithmeticError):
-            # Define a function that returns dimensional residuals (calculated minus assumed pressure and entropy
-            # rises)
-            def calculate_solution_residual(solution_estimate):
-                return np.subtract(calculate_new_solution(solution_estimate), solution_estimate)
-            # Use Turbine1D's dogbox settings. Start from the best Aitken estimate.
-            solution_result = least_squares(
-                calculate_solution_residual, best_Aitken_solution, bounds=solution_bounds,
-                method="dogbox", jac="2-point", x_scale=solution_scales,
-                loss="linear", tr_solver="exact", diff_step=1e-4,
-                xtol=1e-5, ftol=None, gtol=1e-5, max_nfev=300, verbose=0)
-            # Check the least-squares success flag before accepting its solution, as in Turbine1D.
-            if not solution_result.success:
-                raise RuntimeError("Numerical solve for the inter-row pressure and entropy rises did not converge.")
-            solution = solution_result.x
+            try:
+                # Use Turbine1D's dogbox settings. Start from the best Aitken estimate.
+                solution_result = least_squares(
+                    calculate_solution_residual, best_Aitken_solution, bounds=solution_bounds,
+                    method="dogbox", jac="2-point", x_scale=solution_scales,
+                    loss="linear", tr_solver="exact", diff_step=1e-4,
+                    xtol=1e-5, ftol=None, gtol=1e-5, max_nfev=300, verbose=0)
+                # Check the least-squares success flag before accepting its solution, as in Turbine1D.
+                if not solution_result.success:
+                    raise RuntimeError("Numerical solve for the inter-row pressure and entropy rises did not converge.")
+                solution = solution_result.x
+                check_solution(solution)
 
-        # Check that either solver returned a finite pressure within its allowed range and nonnegative
-        # entropy rises. Failure here ensures that solution branch is not validated based on faulty
-        # results. It also ensures that another solution branch is not tried out.
-        if (not np.all(np.isfinite(solution)) or np.less_equal(solution[0], 0) or np.greater(solution[0], p_t0)
-                or np.any(np.less(solution[1:], 0))):
-            raise RuntimeError("Numerical solve for the inter-row pressure and entropy rises returned nonfinite"
-                               " values, an invalid pressure or negative entropy rises.")
-
-        # Confirm that each dimensional residual is below 1e-3, as least_squares only performs convergence check
-        solution_residual = np.subtract(calculate_new_solution(solution), solution)
-        if (not np.all(np.isfinite(solution_residual))
-                or np.any(np.greater_equal(np.abs(solution_residual), 1e-3))):
-            raise RuntimeError("Numerical solve for the inter-row pressure and entropy rises has invalid or"
-                               f" excessive residuals: {solution_residual}; each absolute value must be below"
-                               " 1e-3 Pa for pressure and 1e-3 J/(kg K) for entropy.")
+            # In the second fallback, use relaxed Newton from the original solution estimate. If analyse_turbine is
+            # used with sweep_over_Tt0_PR_RPM, this allows the sweep's initial solution prediction and repair to
+            # supply starting estimate independently of the preceding numerical iterations inside this method.
+            # This avoids inheriting a best Aitken iterate lying very close to an infeasible velocity triangle.
+            except (ValueError, RuntimeError, ArithmeticError):
+                solution = solve_with_relaxed_newton(calculate_solution_residual, initial_solution, solution_scales,
+                                                     solution_bounds, xtol=1e-3, maxiter=100)
+                check_solution(solution)
 
         # After all checks are passed, return the solution
         return solution
@@ -826,40 +929,1009 @@ class TurbineMap:
         return M_rotor_upper_surface, M_rotor_lower_surface
 
     def sweep_over_Tt0_PR_RPM(self, turbine: Turbine1D, gas: IdealGas, loss_model: TraupelLossModel,
-                              p_downstream, starting_limit_calculations, LE_correction_for_starting=None,
-                              no_threads=None):
+                              t_t0_array, PR_array, RPM_array, p_downstream, starting_limit_check,
+                              LE_correction_for_starting=None, no_threads=None, entropy_fraction_at_rotor_throat=0):
         """A method to sweep over given ranges of inlet total temperature, PR and RPM to obtain off-design point
-         analysis results at each combination of these variables."""
+         analysis results at each combination of these variables. PR is always total-to-static: downstream static
+          pressure is fixed and inlet total pressure is PR*p_downstream.
 
-        # Create a meshgrid of t_0, PR and RPM combinations
+        :param Turbine1D turbine: Turbine object with fixed geometry and stored on-design sizing results.
+        :param IdealGas gas: IdealGas object with a model of the working gas.
+        :param TraupelLossModel loss_model: Loss model used by analyse_turbine.
+        :param array_like t_t0_array: Increasing inlet total temperatures, K. A scalar selects one temperature.
+        :param array_like PR_array: Increasing total-to-static pressure ratios, all greater than one.
+        :param array_like RPM_array: Increasing positive rotor speeds, 1/min.
+        :param float p_downstream: Fixed downstream static pressure, Pa.
+        :param bool starting_limit_check: Boolean whether starting diagnostics are calculated after convergence.
+        :param bool or None LE_correction_for_starting: LE correction choice, or None to use the stored choice in
+         Turbine1D.
+        :param int or None no_threads: Maximum number of threads. None uses the available logical CPUs. Each worker
+         uses private copies of turbine, gas and loss_model; the supplied objects are not modified.
+        :param float entropy_fraction_at_rotor_throat: Fraction of aerodynamic rotor entropy at its throat, [0, 1].
+        :return: Stored sweep results: [T_t0_grid, RPM_grid, PR_grid, results_grid]. Each grid has shape
+         (number of temperatures, number of speeds, number of pressure ratios). Each results_grid cell contains
+          (analysis_results, blade_row_results, Traupel_loss_analysis_results), including None values for failed
+           points.
+        :rtype: list[numpy.ndarray]
+        :raises ValueError: If input arrays, downstream pressure, thread count or throat entropy fraction are invalid.
+        """
 
-        # The process of sweeping over the operating points is as follows. For the first t_t0,
-        # the process starts at PR and RPM closest to design point. After solving for this point, two threads start
-        # then sweeping along PR for that RPM curve and solving these operating points - one thread increases PR and
-        # another decreases PR. Two more threads start working up and down RPM values for that initial PR value.
-        # Once, these anchor points on new RPM curves are solved, two new threads start working up and down PR values
-        # like for initial RPM curve. For the initial operating point, on-design point values are
-        # used as initial solution. Then, for the next operating points, solution for the closest PR values
-        # at the same RPM is used as initial solution. If there is no such converged solution, solution for closest
-        # PR value at the closest RPM is used instead as initial solution. To help convergence, if the solution for the
-        # next operating point fails, the PR or RPM step is halved up to 8 times. The next operating point is then
-        # reached with smaller steps, through intermediate solutions, which can be used as initial values for the next
-        # points. These intermediate points are not stored in the sweep results. After sweep results are obtained for
-        # the first t_t0, algorithm repeats the whole procedure for another t_t0, and so on.
+        # The process of sweeping over the operating points is as follows. For the first t_t0, the process starts at PR
+        # and RPM closest to design point. After solving for this point, two threads start then sweeping along PR for
+        # that RPM curve and solving these operating points - one thread increases PR and another decreases PR. Two
+        # more threads start working up and down RPM values for that initial PR value. Once, these anchor points on new
+        # RPM curves are solved, two new threads start working up and down PR values like for initial RPM curve. For
+        # the initial operating point, on-design point values are used as initial solution. Then, for the next
+        # operating points, solution for the closest PR values at the same RPM is used as initial solution. If there is
+        # no such converged solution, solution for closest PR value at the closest RPM is used instead as initial
+        # solution. To help convergence, if the solution for the next operating point fails, the PR or RPM step is
+        # halved up to 8 times. The next operating point is then reached with smaller steps, through intermediate
+        # solutions, which can be used as initial values for the next points. These intermediate points are not stored
+        # in the sweep results. After sweep results are obtained for the first t_t0, algorithm repeats the whole
+        # procedure for another t_t0, and so on. The only difference is that before PR/RPM step is halved, solution
+        # from the same RPM and PR at previous t_t0 is attempted as initial solution.
+
+        # To solve previously unconverged points, another sweep is performed. For given t_t0, this sweep
+        # iterates over the boundary of unconverged region and uses closest converged solution at the same t_t0
+        # as initial solution. After resolving this boundary, the sweep uses it as initial solution for another
+        # set of unconverged points and so on, until all unconverged points were swept over again.
+        # Multithreading is again used. After this sweep is performed for the first t_t0, it is again performed
+        # for another t_t0, and so on.
+
+        # Converged neighbours supply a pressure-normalized prediction of all four solution variables for the solution
+        # of the next operating point. Interpolate across gaps of RPM curve when both sides are solved, otherwise use
+        # limited secant extrapolation. Each initial guess for the next operating point is repaired
+        # before analyse_turbine so energy and continuity allow feasible velocity triangle. Recovery sweep also
+        # uses this same procedure for the prediction and repair of the initial guess for the next operating point.
+
+        # Sweep logic diagram:
+        #  TurbineMap.sweep_over_Tt0_PR_RPM
+        #    |
+        #    +--> Validate t_t0_array, PR_array, RPM_array, p_downstream, throat fraction and no_threads
+        #    |      Invalid sweep settings --> raise ValueError
+        #    +--> Create T_t0, RPM, PR and operating-point result grids
+        #    |      p_t0 = PR*p_downstream; p_2 = p_downstream throughout the sweep
+        #    |      Select sampled anchor RPM and PR nearest to the on-design point
+        #    +--> Create ThreadPoolExecutor; get_worker_models supplies private model copies once per thread
+        #    |      get_worker_models --> (turbine, gas, loss_model) for that executing thread
+        #    |
+        #    +--> FOR EACH t_t0: complete main sweep and recovery before the next temperature --------+
+        #    |      Create shared cache of converged (RPM, PR) results                               |
+        #    |      |                                                                                |
+        #    |      +--> solve_requested_grid_point(anchor_RPM_index, anchor_PR_index)                |
+        #    |      |      Solve the anchor point using the operating-point procedure below           |
+        #    |      |                                                                                |
+        #    |      +--> submit_sweep_job: schedule four continuation directions in the thread pool   |
+        #    |      |      +--> sweep_PR_from_anchor(..., -1): decrease PR at anchor RPM               |
+        #    |      |      +--> sweep_PR_from_anchor(..., +1): increase PR at anchor RPM               |
+        #    |      |      +--> sweep_RPM_from_anchor(-1): decrease RPM at anchor PR                   |
+        #    |      |      +--> sweep_RPM_from_anchor(+1): increase RPM at anchor PR                   |
+        #    |      |             Each new RPM anchor --> submit PR-decreasing and PR-increasing jobs |
+        #    |      |      Each job calls solve_requested_grid_point for its requested grid points    |
+        #    |      |      These jobs store results; their return value is None                       |
+        #    |      |                                                                                |
+        #    |      +--> OPERATING-POINT PROCEDURE (shared by main sweep and recovery)                 |
+        #    |      |      solve_requested_grid_point(RPM_index, PR_index)                            |
+        #    |      |        |                                                                       |
+        #    |      |        v                                                                       |
+        #    |      |      solve_target_operating_point((RPM, PR))                                    |
+        #    |      |        +--> Already in converged cache? Yes --> reuse the result tuple          |
+        #    |      |        +--> Otherwise select nearby converged sources                           |
+        #    |      |        |      Prefer the same RPM curve; also use nearby RPM/PR lines           |
+        #    |      |        |      calculate_grid_step_distance --> normalized squared distance      |
+        #    |      |        |      Previous-temperature result or on-design result can supply a guess|
+        #    |      |        +--> try_operating_point(target, source, source_results, ...)             |
+        #    |      |        |      +--> __predict_initial_solution --> estimated solution vector      |
+        #    |      |        |      |      Interpolate when points bracket the target                 |
+        #    |      |        |      |      Otherwise use limited extrapolation or one source          |
+        #    |      |        |      +--> get_worker_models --> private model objects                  |
+        #    |      |        |      +--> __repair_initial_solution --> repaired solution vector       |
+        #    |      |        |      |      Adjust the guess for energy and continuity compatibility   |
+        #    |      |        |      +--> analyse_turbine --> three result dictionaries                 |
+        #    |      |        |      |      Escaped numerical error --> create_failed_operating_point_results
+        #    |      |        |      |      That helper returns the same three-dictionary tuple        |
+        #    |      |        |      +--> Cache successful solutions; return the result tuple          |
+        #    |      |        |                                                                       |
+        #    |      |        +--> Failed target? Try other source predictions and previous-temperature guess
+        #    |      |        +--> Still numerically unresolved? continue_along_sweep_coordinate       |
+        #    |      |        |      Halve PR/RPM steps up to eight times for this target               |
+        #    |      |        |      Converged intermediate --> retry destination from that solution   |
+        #    |      |        |      Both coordinates differ? Align PR first, then move along RPM      |
+        #    |      |        |      Return destination result tuple; physical branch failure stops retries
+        #    |      |        +--> Return converged or failed operating-point result tuple             |
+        #    |      |        |                                                                       |
+        #    |      |        v                                                                       |
+        #    |      |      Store the requested grid cell under the shared lock                        |
+        #    |      |      Never replace a converged result with a failed result                      |
+        #    |      |      Intermediate points remain in the cache, outside the requested output grid |
+        #    |      |      Update main-sweep progress; report_recovered_grid_point updates recovery   |
+        #    |      |      Return (analysis_results, blade_row_results, Traupel_loss_analysis_results) |
+        #    |      |                                                                                |
+        #    |      +--> Wait until all main-sweep jobs, including newly submitted PR jobs, finish     |
+        #    |      |                                                                                |
+        #    |      +--> RECOVERY LOOP ---------------------------------------------------------+     |
+        #    |      |      Record initially unresolved grid points for recovery progress        |     |
+        #    |      |      Copy cached successes at requested coordinates into the output grid  |     |
+        #    |      |      Select unresolved points adjacent to converged grid points           |     |
+        #    |      |      No such points? --> finish recovery                                  |     |
+        #    |      |      Parallel solve_requested_grid_point calls use the SAME point procedure|     |
+        #    |      |        Prediction includes interpolation across gaps on the RPM curve     |     |
+        #    |      |      New grid points recovered? Yes --> advance unresolved boundary ------+     |
+        #    |      |                                 No  --> finish recovery                         |
+        #    |      |      report_recovered_grid_point counts each recovered point once; returns None|
+        #    |      |      Print recovered percentage relative to the initially unresolved set        |
+        #    |      |                                                                                |
+        #    |      +--> Keep converged results as sources for the next temperature ------------------+
+        #    |
+        #    +--> Store self.sweep_results = [T_t0_grid, RPM_grid, PR_grid, results_grid]
+        #    |      Grid shape: (number of temperatures, number of RPMs, number of PRs)
+        #    |      Each results_grid cell: (analysis_results, blade_row_results, Traupel_loss_analysis_results)
+        #    |      Failed cells retain None calculated values and the operating-point failure flags
+        #    +--> Print final percentage of requested grid points that converged
+        #    +--> Return self.sweep_results; plotting is a separate plot_turbine_map call
+
+        # Create a meshgrid of t_t0, PR and RPM combinations
+        inlet_total_temperatures, PR_values, RPM_values = [np.atleast_1d(np.asarray(sample_values, dtype=float))
+            for sample_values in (t_t0_array, PR_array, RPM_array)]
+
+        # Check the sample axes before creating numerical jobs. Keep their increasing order in the stored grids.
+        for sample_values, sample_array_name in (
+            (inlet_total_temperatures, "t_t0_array"), (PR_values, "PR_array"), (RPM_values, "RPM_array")):
+            # Reject empty, nonfinite, nonpositive or unordered sample coordinates.
+            if (sample_values.ndim != 1 or not sample_values.size or not np.all(np.isfinite(sample_values))
+                or np.any(sample_values <= 0) or np.any(np.diff(sample_values) <= 0)):
+                raise ValueError(f"{sample_array_name} must contain increasing, finite, positive values.")
+
+        # Require expansion, positive downstream pressure and a rotor throat entropy fraction between zero and one.
+        if (np.any(PR_values <= 1) or not np.isfinite(p_downstream) or p_downstream <= 0
+            or not np.isfinite(entropy_fraction_at_rotor_throat) or not 0 <= entropy_fraction_at_rotor_throat <= 1):
+            raise ValueError("PR must exceed one, downstream pressure must be positive,"
+                             " and throat fraction must be in [0, 1].")
+
+        # Accept only a positive integer when the user explicitly selects the worker count.
+        if no_threads is not None and (not isinstance(no_threads, (int, np.integer)) or no_threads < 1):
+            raise ValueError("no_threads must be a positive integer or None.")
+
+        # Prepare the sweep
+        worker_count = ((getattr(os, "process_cpu_count", os.cpu_count)() or 1) if no_threads is None else int(no_threads))
+        inlet_total_temperature_grid, RPM_grid, PR_grid = np.meshgrid(
+            inlet_total_temperatures, RPM_values, PR_values, indexing="ij")
+        operating_point_results_grid = np.empty(inlet_total_temperature_grid.shape, dtype=object)
+        operating_point_results_grid.fill(None)
+        design_analysis_results = turbine.analysis_results_at_design_point
+        design_initial_results = (design_analysis_results,
+            turbine.blade_row_results_at_design_point, turbine.loss_model_results_at_design_point)
+        design_operating_point = (float(design_analysis_results["RPM"]),
+            float(design_analysis_results["p_t0"] / design_analysis_results["p_2"]))
+        # Anchor point is the point with the same PR and RPM as the design values
+        anchor_RPM_index = int(np.argmin(abs(RPM_values - design_analysis_results["RPM"])))
+        anchor_PR_index = int(np.argmin(abs(PR_values - design_analysis_results["p_t0"] / design_analysis_results["p_2"])))
+        RPM_grid_step = np.min(np.diff(RPM_values)) if RPM_values.size > 1 else max(RPM_values[0], 1.0)
+        PR_grid_step = np.min(np.diff(PR_values)) if PR_values.size > 1 else max(PR_values[0], 1.0)
+        thread_local_model_storage = local()
+        sweep_state_lock = Lock()
+        previous_temperature_results = {}
+
+        # Count requested grid points across all inlet temperatures and report each five-percent milestone once.
+        number_of_grid_points = operating_point_results_grid.size
+        number_of_calculated_grid_points = 0
+        next_progress_percentage = 5
+        print("Sweep in progress. 0.00% of grid points calculated.", flush=True)
+
+        # Define a function that will give each numerical worker private model objects once, then reuse them for its
+        # later operating points.
+        def get_worker_models():
+            # Create private copies once per thread so simultaneous operating points cannot overwrite model state.
+            if not hasattr(thread_local_model_storage, "models"):
+                thread_local_model_storage.models = deepcopy((turbine, gas, loss_model))
+            return thread_local_model_storage.models
+
+        # Define a function that will measure distance in grid steps so pressure ratio and RPM have comparable weights
+        # for cross-curve guesses.
+        def calculate_grid_step_distance(first_operating_point, second_operating_point):
+            return (((first_operating_point[0] - second_operating_point[0]) / RPM_grid_step) ** 2
+                    + ((first_operating_point[1] - second_operating_point[1]) / PR_grid_step) ** 2)
 
         # Iterate over operating points.
+        with ThreadPoolExecutor(max_workers=worker_count) as sweep_executor:
+            # Complete the main sweep and recovery at this inlet temperature before advancing to the next temperature.
+            for temperature_index, t_t0 in enumerate(inlet_total_temperatures):
+                # Keep converged points and continuation intermediates at this temperature available to all workers. A
+                # failed point never replaces a converged one in this pool or in operating_point_results_grid. Cache
+                # keys are (RPM, PR); each result tuple contains analysis, blade-row and loss dictionaries.
+                converged_results_by_operating_point = {}
+                pending_sweep_jobs = set()
 
-        # Assemble sweep results
+                # Recovery tracking stays empty during the main sweep and is initialized from its unresolved points.
+                unrecovered_grid_point_indices = set()
+                number_of_initially_unconverged_grid_points = 0
+                next_recovery_progress_percentage = 5
 
-        # To solve previously unconverged points, another sweep is performed. For given t_t0, this sweep iterates over
-        # the boundary of unconverged region and uses closest converged solution as initial solution. After resolving
-        # this boundary, the sweep uses it as initial solution for another set of unconverged points and so on, until
-        # all unconverged points were swept over again. Multithreading is again used. After this sweep is performed for
-        # the first t_t0, it is again performed for another t_t0, and so on.
+                # Define a function that will report each recovered grid point once. Callers hold sweep_state_lock while
+                # updating stored results.
+                def report_recovered_grid_point(grid_point_indices):
+                    nonlocal next_recovery_progress_percentage
+                    # Ignore points outside the initial unresolved set, including points already counted as recovered.
+                    if grid_point_indices not in unrecovered_grid_point_indices:
+                        return
+                    RPM_index, PR_index = grid_point_indices
+                    # Count recovery only after the requested grid location contains a converged result.
+                    if not operating_point_results_grid[temperature_index, RPM_index, PR_index][0].get("converged"):
+                        return
+                    unrecovered_grid_point_indices.remove(grid_point_indices)
+                    number_of_recovered_grid_points = (number_of_initially_unconverged_grid_points
+                                                      - len(unrecovered_grid_point_indices))
+                    # Keep the initial unresolved-point count fixed and print crossed milestones in ascending order.
+                    while (next_recovery_progress_percentage <= 100 and number_of_recovered_grid_points * 100
+                           >= next_recovery_progress_percentage * number_of_initially_unconverged_grid_points):
+                        print("Recovery sweep of unconverged points in progress. "
+                              f"{next_recovery_progress_percentage:.2f} % of all unconverged points recovered.",
+                              flush=True)
+                        next_recovery_progress_percentage += 5
 
-        self.sweep_results = ...
+                # Define a function that will retain imposed conditions and failure flags when a numerical error occurs
+                # before analyse_turbine reaches its own failure handler, for example when an initial estimate is
+                # outside its bounds.
+                def create_failed_operating_point_results(target_operating_point):
+                    failed_analysis_results = dict.fromkeys(design_analysis_results)
+                    failed_analysis_results.update(T_t0=float(t_t0),
+                        RPM=float(target_operating_point[0]), p_t0=float(target_operating_point[1] * p_downstream),
+                        p_2=float(p_downstream), converged=False, failure_reason="unconverged solution")
+                    return (failed_analysis_results, dict.fromkeys(turbine.blade_row_results_at_design_point),
+                        dict.fromkeys(turbine.loss_model_results_at_design_point))
 
-    def plot_turbine_map(self, sweep_results, eta_type, plot_unstarted_regions, plot_choked_rotor, plot_choked_stator,
-                         plot_unchoked_stator):
-        """A method to plot corrected massflow, power and efficiency against PR from stored or given sweep results."""
-        ...
+                # Define a function that will try interpolation first, then one-sided predictions from nearby sources,
+                # including both sides of a gap. Before halving, also try the same PR/RPM point from the previous
+                # temperature if available.
+                def solve_target_operating_point(target_operating_point):
+                    # Take a consistent snapshot of converged results while holding the shared sweep-state lock.
+                    with sweep_state_lock:
+                        cached_operating_point_results = converged_results_by_operating_point.get(target_operating_point)
+                        available_converged_results = list(converged_results_by_operating_point.items())
+                    # Return an already converged target instead of solving it again.
+                    if cached_operating_point_results is not None:
+                        return cached_operating_point_results
+                    initial_guess_sources = []
+                    # Choose initial-guess sources from the converged operating points currently available at this
+                    # temperature.
+                    if available_converged_results:
+                        converged_results_at_target_RPM = [(operating_point, operating_point_results)
+                            for operating_point, operating_point_results in available_converged_results
+                            if operating_point[0] == target_operating_point[0]]
+                        nearest_results_on_RPM_curve = (
+                            min(converged_results_at_target_RPM, key=lambda converged_point_and_results: abs(
+                                    converged_point_and_results[0][1] - target_operating_point[1]))
+                            if converged_results_at_target_RPM
+                            else min(available_converged_results, key=lambda converged_point_and_results: (
+                                    abs(converged_point_and_results[0][0] - target_operating_point[0]),
+                                    abs(converged_point_and_results[0][1] - target_operating_point[1]))))
+                        nearest_results_in_grid_steps = min(available_converged_results,
+                            key=lambda converged_point_and_results: calculate_grid_step_distance(
+                                converged_point_and_results[0], target_operating_point))
+                        initial_guess_sources.extend((nearest_results_on_RPM_curve, nearest_results_in_grid_steps))
+                        # Keep a source on either side available if interpolation or extrapolation from the first
+                        # source fails. This matters when a gap separates distinct nonlinear solution basins.
+                        # Coordinate index 1 varies PR at fixed RPM; index 0 varies RPM at fixed PR.
+                        for sweep_coordinate_index in (1, 0):
+                            # Keep a source on each side of the target, checking decreasing and increasing coordinate
+                            # directions.
+                            for sweep_direction in (-1, 1):
+                                converged_results_on_same_sweep_line = [(operating_point, operating_point_results)
+                                    for operating_point, operating_point_results in available_converged_results
+                                    if operating_point[1 - sweep_coordinate_index]
+                                    == target_operating_point[1 - sweep_coordinate_index]
+                                    and (operating_point[sweep_coordinate_index]
+                                        - target_operating_point[sweep_coordinate_index]) * sweep_direction > 0]
+                                # Add the closest converged point on this side of the same constant-RPM or constant-PR
+                                # line.
+                                if converged_results_on_same_sweep_line:
+                                    initial_guess_sources.append(min(converged_results_on_same_sweep_line,
+                                            key=lambda converged_point_and_results: abs(
+                                                converged_point_and_results[0][sweep_coordinate_index]
+                                                - target_operating_point[sweep_coordinate_index])))
+                    previous_temperature_point_results = previous_temperature_results.get(target_operating_point)
+                    # Also retain a converged result at the same RPM and PR from the previous inlet temperature.
+                    if previous_temperature_point_results is not None and previous_temperature_point_results[0].get("converged"):
+                        initial_guess_sources.append((target_operating_point, previous_temperature_point_results))
+                    # Use the stored on-design results when no converged off-design source is available.
+                    if not initial_guess_sources:
+                        initial_guess_sources.append((design_operating_point, design_initial_results))
+                    results_by_initial_guess = {}
+                    number_of_step_halvings = 0
+
+                    # Define a function that will reuse identical attempts within this target solve. Store successful
+                    # intermediate points only in converged_results_by_operating_point, not in the requested result
+                    # grid.
+                    def try_operating_point(operating_point, source_operating_point, source_results, interpolate=False):
+                        # Read the trial-point cache and predictor sources together under the shared sweep-state lock.
+                        with sweep_state_lock:
+                            cached_trial_point_results = converged_results_by_operating_point.get(operating_point)
+                            converged_results_for_prediction = list(converged_results_by_operating_point.items())
+                        # Reuse a converged trial point even when it was found by another worker.
+                        if cached_trial_point_results is not None:
+                            return cached_trial_point_results
+                        # Previous-temperature results are standalone guesses; do not combine their entropy values with
+                        # current-temperature neighbours in a secant or interpolation formula.
+                        if source_results[0]["T_t0"] != t_t0:
+                            converged_results_for_prediction = []
+                        initial_solution_estimate = self.__predict_initial_solution(source_operating_point, source_results,
+                            operating_point, converged_results_for_prediction, p_downstream, interpolate)
+                        # Identify an attempt by its (RPM, PR) point and its four pressure/entropy estimates.
+                        predicted_guess_cache_key = (operating_point, tuple(initial_solution_estimate))
+                        # Reuse an attempt with the same operating point and predicted solution vector.
+                        if predicted_guess_cache_key in results_by_initial_guess:
+                            return results_by_initial_guess[predicted_guess_cache_key]
+                        worker_turbine, worker_gas, worker_loss_model = get_worker_models()
+                        initial_solution_estimate = self.__repair_initial_solution(
+                            initial_solution_estimate, worker_turbine, worker_gas, worker_loss_model,
+                            operating_point[1] * p_downstream, float(t_t0), p_downstream, operating_point[0])
+                        repaired_guess_cache_key = (operating_point, tuple(initial_solution_estimate))
+                        # Reuse an attempt when repair produces a solution vector that has already been tried at this
+                        # point.
+                        if repaired_guess_cache_key in results_by_initial_guess:
+                            results_by_initial_guess[predicted_guess_cache_key] = results_by_initial_guess[
+                                repaired_guess_cache_key]
+                            return results_by_initial_guess[predicted_guess_cache_key]
+                        # Analyse the trial operating point with the worker model objects and repaired initial
+                        # solution.
+                        try:
+                            operating_point_results = self.analyse_turbine(
+                                worker_turbine, worker_gas, worker_loss_model, initial_solution_estimate,
+                                operating_point[1] * p_downstream, float(t_t0), p_downstream, operating_point[0],
+                                starting_limit_check, LE_correction_for_starting, entropy_fraction_at_rotor_throat)
+                        # Retain a failed result if numerical or arithmetic errors escape the operating-point analysis.
+                        except (ValueError, RuntimeError, ArithmeticError):
+                            operating_point_results = create_failed_operating_point_results(operating_point)
+                        results_by_initial_guess[predicted_guess_cache_key] = results_by_initial_guess[
+                            repaired_guess_cache_key] = operating_point_results
+                        # Make a converged trial point available to later predictions and continuation steps.
+                        if operating_point_results[0].get("converged"):
+                            # Publish the result while holding the lock used by all sweep workers.
+                            with sweep_state_lock:
+                                converged_results_by_operating_point[operating_point] = operating_point_results
+                        return operating_point_results
+
+                    # Define a function that will halve a PR or RPM interval from a converged anchor. Retry the original
+                    # destination after every successful midpoint; share the eight-halving budget across both coordinate
+                    # directions.
+                    def continue_along_sweep_coordinate(anchor_operating_point, source_results,
+                                                        destination_operating_point):
+                        nonlocal number_of_step_halvings
+                        destination_results = try_operating_point(
+                            destination_operating_point, anchor_operating_point, source_results)
+                        # Stop continuation when the destination converges or branch validation gives a physical
+                        # failure.
+                        if (destination_results[0].get("converged")
+                            or destination_results[0].get("failure_reason") != "unconverged solution"):
+                            return destination_results
+                        sweep_coordinate_index = (1 if anchor_operating_point[0] == destination_operating_point[0] else 0)
+                        halving_interval_endpoint = destination_operating_point
+                        # Share at most eight step halvings across all continuation attempts for this target.
+                        while number_of_step_halvings < 8:
+                            midpoint_coordinate_value = (anchor_operating_point[sweep_coordinate_index]
+                                + halving_interval_endpoint[sweep_coordinate_index]) / 2
+                            # Stop if floating-point rounding leaves no distinct midpoint between the interval
+                            # endpoints.
+                            if (midpoint_coordinate_value == anchor_operating_point[sweep_coordinate_index]
+                                or midpoint_coordinate_value == halving_interval_endpoint[sweep_coordinate_index]):
+                                break
+                            midpoint_operating_point = list(anchor_operating_point)
+                            midpoint_operating_point[sweep_coordinate_index] = midpoint_coordinate_value
+                            midpoint_operating_point = tuple(midpoint_operating_point)
+                            number_of_step_halvings += 1
+                            operating_point_results = try_operating_point(
+                                midpoint_operating_point, anchor_operating_point, source_results, interpolate=True)
+                            # Use a converged midpoint as the new anchor before retrying the original destination.
+                            if operating_point_results[0].get("converged"):
+                                anchor_operating_point, source_results = (midpoint_operating_point, operating_point_results)
+                                destination_results = try_operating_point(
+                                    destination_operating_point, anchor_operating_point, source_results)
+                                # Return a converged destination or a physical branch failure without taking further
+                                # midpoint steps.
+                                if (destination_results[0].get("converged")
+                                    or destination_results[0].get("failure_reason") != "unconverged solution"):
+                                    return destination_results
+                                halving_interval_endpoint = destination_operating_point
+                            # Stop halving this interval when the midpoint fails physical branch validation.
+                            elif operating_point_results[0].get("failure_reason") != "unconverged solution":
+                                break
+                            # If the midpoint fails numerically, shorten the interval toward the last converged anchor.
+                            else:
+                                halving_interval_endpoint = midpoint_operating_point
+                        return destination_results
+
+                    # Interpolate across a bracketed gap first, then try predictions from each available side. Both
+                    # main-sweep and recovery calls enter here before introducing intermediate points.
+                    operating_point_results = try_operating_point(target_operating_point,
+                        initial_guess_sources[0][0], initial_guess_sources[0][1], interpolate=True)
+                    # Accept the interpolated prediction when it converges, or retain its physical branch failure.
+                    if (operating_point_results[0].get("converged")
+                        or operating_point_results[0].get("failure_reason") != "unconverged solution"):
+                        return operating_point_results
+                    # Try a one-sided prediction from each available source before introducing continuation midpoints.
+                    for source_operating_point, source_results in initial_guess_sources:
+                        operating_point_results = try_operating_point(
+                            target_operating_point, source_operating_point, source_results)
+                        # Stop trying other guesses after convergence or a physical branch-validation failure.
+                        if (operating_point_results[0].get("converged")
+                            or operating_point_results[0].get("failure_reason") != "unconverged solution"):
+                            return operating_point_results
+                    # Refresh available converged sources after other workers may have published new results.
+                    with sweep_state_lock:
+                        available_converged_results = list(converged_results_by_operating_point.items())
+                    # Return the numerical failure if no converged anchor is available for continuation.
+                    if not available_converged_results:
+                        return operating_point_results
+                    anchor_operating_point, source_results = min(available_converged_results,
+                        key=lambda converged_point_and_results: calculate_grid_step_distance(
+                            converged_point_and_results[0], target_operating_point))
+                    # Align PR first if the closest usable anchor differs in both RPM and PR, then move along RPM.
+                    if (anchor_operating_point[0] != target_operating_point[0]
+                        and anchor_operating_point[1] != target_operating_point[1]):
+                        PR_aligned_operating_point = (anchor_operating_point[0], target_operating_point[1])
+                        PR_aligned_point_results = continue_along_sweep_coordinate(
+                            anchor_operating_point, source_results, PR_aligned_operating_point)
+                        # Do not continue along RPM when the preceding PR alignment failed.
+                        if not PR_aligned_point_results[0].get("converged"):
+                            return operating_point_results
+                        anchor_operating_point, source_results = PR_aligned_operating_point, PR_aligned_point_results
+                    return continue_along_sweep_coordinate(anchor_operating_point, source_results, target_operating_point)
+
+                # Define a function that will store only requested points, preserving a previously converged result if
+                # another worker found it.
+                def solve_requested_grid_point(RPM_index, PR_index):
+                    # Share progress counters across all temperatures and numerical workers.
+                    nonlocal number_of_calculated_grid_points, next_progress_percentage
+                    target_operating_point = (float(RPM_values[RPM_index]), float(PR_values[PR_index]))
+                    operating_point_results = solve_target_operating_point(target_operating_point)
+                    # Protect the shared result grid while checking and updating the requested location.
+                    with sweep_state_lock:
+                        stored_operating_point_results = operating_point_results_grid[temperature_index, RPM_index, PR_index]
+                        # Write the new result only if this grid point is still empty or unresolved.
+                        if stored_operating_point_results is None or not stored_operating_point_results[0].get("converged"):
+                            operating_point_results_grid[temperature_index, RPM_index, PR_index] = (operating_point_results)
+                        # Count only the first completed attempt at this requested point, excluding recovery retries.
+                        if stored_operating_point_results is None:
+                            number_of_calculated_grid_points += 1
+                            # Print crossed milestones under the lock so parallel workers cannot repeat or reorder them.
+                            while (next_progress_percentage <= 100 and number_of_calculated_grid_points * 100
+                                   >= next_progress_percentage * number_of_grid_points):
+                                print(f"Sweep in progress. {next_progress_percentage:.2f}% of grid points calculated.",
+                                      flush=True)
+                                next_progress_percentage += 5
+                        # Recovery retries use the same storage path and can now advance the recovery counter.
+                        report_recovered_grid_point((RPM_index, PR_index))
+                    return operating_point_results
+
+                # Define a function that will sweep away from the anchor PR. After a failure,
+                # solve_target_operating_point selects its next guess from the closest available converged points,
+                # including other RPM curves and continuation intermediates.
+                def sweep_PR_from_anchor(RPM_index, sweep_direction):
+                    sweep_stop_index = PR_values.size if sweep_direction > 0 else -1
+                    # Visit each remaining PR index on this side of the anchor.
+                    for PR_index in range(anchor_PR_index + sweep_direction, sweep_stop_index, sweep_direction):
+                        solve_requested_grid_point(RPM_index, PR_index)
+
+                # Define a function that will publish dynamically added work before its parent job finishes so one
+                # worker also remains safe.
+                def submit_sweep_job(job_function, *job_arguments):
+                    sweep_job = sweep_executor.submit(job_function, *job_arguments)
+                    # Protect the shared set of pending jobs while adding the newly submitted future.
+                    with sweep_state_lock:
+                        pending_sweep_jobs.add(sweep_job)
+
+                # Define a function that will move to new RPM curves at the anchor PR and launch both PR directions as
+                # each anchor is found.
+                def sweep_RPM_from_anchor(sweep_direction):
+                    sweep_stop_index = RPM_values.size if sweep_direction > 0 else -1
+                    # Visit the remaining RPM indices on this side of the anchor RPM.
+                    for RPM_index in range(anchor_RPM_index + sweep_direction, sweep_stop_index, sweep_direction):
+                        solve_requested_grid_point(RPM_index, anchor_PR_index)
+                        submit_sweep_job(sweep_PR_from_anchor, RPM_index, -1)
+                        submit_sweep_job(sweep_PR_from_anchor, RPM_index, 1)
+
+                solve_requested_grid_point(anchor_RPM_index, anchor_PR_index)
+                submit_sweep_job(sweep_PR_from_anchor, anchor_RPM_index, -1)
+                submit_sweep_job(sweep_PR_from_anchor, anchor_RPM_index, 1)
+                submit_sweep_job(sweep_RPM_from_anchor, -1)
+                submit_sweep_job(sweep_RPM_from_anchor, 1)
+                # Wait until every main-sweep job, including jobs submitted by other jobs, has finished.
+                while True:
+                    # Copy the pending-job set under the lock before waiting outside the protected section.
+                    with sweep_state_lock:
+                        sweep_jobs_to_wait_for = set(pending_sweep_jobs)
+                    # Leave the waiting loop only when no main-sweep jobs remain registered.
+                    if not sweep_jobs_to_wait_for:
+                        break
+                    completed_sweep_jobs, _unfinished_sweep_jobs = wait(sweep_jobs_to_wait_for, return_when=FIRST_COMPLETED)
+                    # Retrieve each completed job result so worker exceptions are reported to the calling thread.
+                    for sweep_job in completed_sweep_jobs:
+                        sweep_job.result()
+                    # Remove completed futures while retaining any jobs submitted during the wait.
+                    with sweep_state_lock:
+                        pending_sweep_jobs.difference_update(completed_sweep_jobs)
+
+                # Assemble sweep results
+                temperature_results_grid = operating_point_results_grid[temperature_index]
+
+                # Fix the recovery denominator to the points still unconverged after the main sweep at this temperature.
+                unrecovered_grid_point_indices = {tuple(grid_point_indices)
+                    for grid_point_indices in np.ndindex(temperature_results_grid.shape)
+                    if not temperature_results_grid[grid_point_indices][0].get("converged", False)}
+                number_of_initially_unconverged_grid_points = len(unrecovered_grid_point_indices)
+                # Do not announce a recovery sweep when every requested point has already converged.
+                if number_of_initially_unconverged_grid_points:
+                    print("Recovery sweep of unconverged points in progress. "
+                          "0.00 % of all unconverged points recovered.", flush=True)
+
+                # Do recovery sweep
+                while True:
+                    # A continuation solve can land exactly on another requested point. Publish those cached successes
+                    # before checking the boundary; off-grid intermediate points remain unstored.
+                    with sweep_state_lock:
+                        # Check every requested RPM/PR grid location for a converged continuation result in the shared
+                        # cache.
+                        for grid_RPM_index, grid_PR_index in np.ndindex(temperature_results_grid.shape):
+                            cached_operating_point_results = converged_results_by_operating_point.get(
+                                (float(RPM_values[grid_RPM_index]), float(PR_values[grid_PR_index])))
+                            # Store a cached success at this requested location; off-grid continuation points remain
+                            # unstored.
+                            if cached_operating_point_results is not None:
+                                temperature_results_grid[grid_RPM_index, grid_PR_index] = (cached_operating_point_results)
+                                # Include requested points recovered through cached continuation solutions.
+                                report_recovered_grid_point((grid_RPM_index, grid_PR_index))
+                    converged_operating_point_mask = np.array(
+                        [[grid_point_results[0].get("converged", False) for grid_point_results in RPM_curve_results]
+                            for RPM_curve_results in temperature_results_grid], dtype=bool)
+                    unresolved_boundary_grid_indices = []
+                    # Inspect every unresolved grid location for an immediately adjacent converged operating point.
+                    for RPM_index, PR_index in np.argwhere(~converged_operating_point_mask):
+                        adjacent_grid_indices = ((RPM_index - 1, PR_index),
+                            (RPM_index + 1, PR_index), (RPM_index, PR_index - 1), (RPM_index, PR_index + 1))
+                        # Queue the unresolved point if an in-bounds grid neighbour has converged; adjacency is along
+                        # PR or RPM.
+                        if any(0 <= grid_RPM_index < RPM_values.size and 0 <= grid_PR_index < PR_values.size
+                            and converged_operating_point_mask[grid_RPM_index, grid_PR_index]
+                            for grid_RPM_index, grid_PR_index in adjacent_grid_indices):
+                            unresolved_boundary_grid_indices.append((int(RPM_index), int(PR_index)))
+                    # Stop recovery when no unresolved grid point touches a converged one.
+                    if not unresolved_boundary_grid_indices:
+                        break
+                    boundary_retry_results = list(
+                        sweep_executor.map(lambda grid_point_indices: solve_requested_grid_point(*grid_point_indices),
+                            unresolved_boundary_grid_indices))
+                    # Stop after a complete boundary retry adds no converged requested operating points.
+                    if not any(operating_point_results[0].get("converged")
+                        for operating_point_results in boundary_retry_results):
+                        break
+                # Report the actual recovered fraction after recovery converges or stops making progress.
+                if number_of_initially_unconverged_grid_points:
+                    recovered_grid_point_percentage = 100 * (number_of_initially_unconverged_grid_points
+                        - len(unrecovered_grid_point_indices)) / number_of_initially_unconverged_grid_points
+                    print("Recovery sweep of unconverged points done. "
+                          f"{recovered_grid_point_percentage:.2f} % of all unconverged points recovered.", flush=True)
+                previous_temperature_results = {
+                    (float(RPM_values[grid_RPM_index]), float(PR_values[grid_PR_index])): temperature_results_grid[
+                        grid_RPM_index, grid_PR_index]
+                    for grid_RPM_index, grid_PR_index in np.ndindex(temperature_results_grid.shape)}
+
+        self.sweep_results = [inlet_total_temperature_grid, RPM_grid, PR_grid, operating_point_results_grid]
+        # Report convergence after all main-sweep and recovery jobs have finished.
+        number_of_converged_grid_points = sum(grid_point_results[0].get("converged", False)
+            for grid_point_results in operating_point_results_grid.flat)
+        converged_grid_point_percentage = 100 * number_of_converged_grid_points / number_of_grid_points
+        print(f"Sweep done. {converged_grid_point_percentage:.2f}% of grid points converged", flush=True)
+        return self.sweep_results
+
+    def __predict_initial_solution(self, source_operating_point, source_results, target_operating_point,
+                                   available_converged_results, p_downstream, interpolate=True):
+        """Predict p_1 and three entropy rises from previously converged operating points.
+         Pressure is predicted as p_1/p_t0. If interpolate=True and converged points exist at both lower and higher
+          PR on the target RPM curve, interpolate between them. Otherwise, try interpolation between lower and
+           higher RPM at the target PR.
+
+         If interpolation is not used, two nearby converged points on the same RPM curve or constant-PR line to
+          provide secant extrapolation. Extrapolation is used only when the target is no farther from
+           the chosen source than twice the PR or RPM spacing between those two converged points. If no suitable pair
+            can be used, reuse the chosen source point's three entropy estimates and p_1/p_t0. This also covers having
+             only one usable converged operating point.
+
+        :param tuple source_operating_point: (RPM, PR) coordinates of the chosen converged point used as a starting guess.
+        :param tuple source_results: Analysis, blade-row and loss result dictionaries for source_operating_point.
+        :param tuple target_operating_point: Requested (RPM, PR) coordinates.
+        :param list available_converged_results: Pairs of (RPM, PR) coordinates and converged results at the same inlet
+         temperature.
+        :param float p_downstream: Fixed downstream static pressure, Pa.
+        :param bool interpolate: Boolean whether to prefer interpolation across a bracketed gap.
+        :return: Initial p_1 and three entropy estimates in physical units.
+        :rtype: numpy.ndarray
+        """
+
+        # Normalize only pressure so estimates remain comparable when inlet total pressure changes with PR.
+        def get_pressure_normalized_solution(operating_point_results):
+            operating_point_analysis_results = operating_point_results[0]
+            return np.array([operating_point_analysis_results["p_1"] / operating_point_analysis_results["p_t0"],
+                    operating_point_analysis_results["delta_s_stator"],
+                    operating_point_analysis_results["delta_s_rotor"],
+                    operating_point_analysis_results["delta_s_rotor_additional"]], dtype=float)
+
+        # Solution components are p_1/p_t0, delta_s_stator, delta_s_rotor and delta_s_rotor_additional. Operating-point
+        # coordinates use index 0 for RPM and index 1 for total-to-static PR.
+        predicted_solution = get_pressure_normalized_solution(source_results)
+
+        # A gap on the target RPM curve has two known sides. Interpolate between its closest lower and upper PR; use
+        # the same rule along RPM if only the constant-PR line brackets the target.
+        if interpolate:
+            # Look for PR brackets at the target RPM first, then RPM brackets at the target PR.
+            for sweep_coordinate_index in (1, 0):
+                converged_results_on_same_sweep_line = [(operating_point, operating_point_results)
+                    for operating_point, operating_point_results in available_converged_results
+                    if operating_point[1 - sweep_coordinate_index]
+                    == target_operating_point[1 - sweep_coordinate_index]]
+                lower_coordinate_results = [(operating_point, operating_point_results)
+                    for operating_point, operating_point_results in converged_results_on_same_sweep_line
+                    if operating_point[sweep_coordinate_index] < target_operating_point[sweep_coordinate_index]]
+                higher_coordinate_results = [(operating_point, operating_point_results)
+                    for operating_point, operating_point_results in converged_results_on_same_sweep_line
+                    if operating_point[sweep_coordinate_index] > target_operating_point[sweep_coordinate_index]]
+                # Interpolate only when this coordinate has converged sources below and above the target.
+                if lower_coordinate_results and higher_coordinate_results:
+                    lower_bracketing_point, lower_bracketing_results = max(lower_coordinate_results,
+                        key=lambda converged_point_and_results: converged_point_and_results[0][sweep_coordinate_index])
+                    upper_bracketing_point, upper_bracketing_results = min(higher_coordinate_results,
+                        key=lambda converged_point_and_results: converged_point_and_results[0][sweep_coordinate_index])
+                    prediction_interval_fraction = (
+                        target_operating_point[sweep_coordinate_index] - lower_bracketing_point[sweep_coordinate_index]) / (
+                        upper_bracketing_point[sweep_coordinate_index] - lower_bracketing_point[sweep_coordinate_index])
+                    predicted_solution = get_pressure_normalized_solution(
+                        lower_bracketing_results) + prediction_interval_fraction * (
+                        get_pressure_normalized_solution(upper_bracketing_results)
+                        - get_pressure_normalized_solution(lower_bracketing_results))
+                    predicted_solution[0] *= target_operating_point[1] * p_downstream
+                    return predicted_solution
+
+        # If no bracket is used, extrapolate the trend behind the chosen source. Limit extrapolation to twice that
+        # interval; a distant target instead starts from the pressure-scaled source and may need step halving.
+        for sweep_coordinate_index in (1, 0):
+            # Skip a coordinate unless source and target share the other coordinate and differ along this one.
+            if (source_operating_point[1 - sweep_coordinate_index]
+                != target_operating_point[1 - sweep_coordinate_index]
+                or source_operating_point[sweep_coordinate_index] == target_operating_point[sweep_coordinate_index]):
+                continue
+            converged_results_on_same_sweep_line = [(operating_point, operating_point_results)
+                for operating_point, operating_point_results in available_converged_results
+                if operating_point[1 - sweep_coordinate_index] == source_operating_point[1 - sweep_coordinate_index]
+                and operating_point[sweep_coordinate_index] != source_operating_point[sweep_coordinate_index]]
+            target_coordinate_direction = np.sign(
+                target_operating_point[sweep_coordinate_index] - source_operating_point[sweep_coordinate_index])
+            results_behind_source_point = [(operating_point, operating_point_results)
+                for operating_point, operating_point_results in converged_results_on_same_sweep_line
+                if (operating_point[sweep_coordinate_index] - source_operating_point[sweep_coordinate_index])
+                * target_coordinate_direction < 0]
+            # Use another converged point on this same sweep line to estimate the local solution trend.
+            if converged_results_on_same_sweep_line:
+                previous_operating_point, previous_point_results = min(
+                    results_behind_source_point or converged_results_on_same_sweep_line,
+                    key=lambda converged_point_and_results: abs(converged_point_and_results[0][sweep_coordinate_index]
+                        - source_operating_point[sweep_coordinate_index]))
+                prediction_interval_fraction = (
+                    (target_operating_point[sweep_coordinate_index] - source_operating_point[sweep_coordinate_index]) /
+                    (source_operating_point[sweep_coordinate_index] - previous_operating_point[sweep_coordinate_index]))
+                # Limit extrapolation to twice the source interval so distant targets do not receive excessive
+                # predictions.
+                if abs(prediction_interval_fraction) <= 2:
+                    predicted_solution += prediction_interval_fraction * (
+                        predicted_solution - get_pressure_normalized_solution(previous_point_results))
+            break
+
+        # Keep the predictor within the numerical box bounds. Coupled temperature/velocity constraints are repaired
+        # separately; these operations affect only the initial estimate, not the converged loss values.
+        predicted_solution[0] = (np.clip(predicted_solution[0], 1e-12, 1 - 1e-12) * target_operating_point[1] * p_downstream)
+        predicted_solution[1:] = np.maximum(predicted_solution[1:], 0.0)
+        return predicted_solution
+
+    def __repair_initial_solution(self, initial_solution, turbine: Turbine1D, gas: IdealGas,
+                                  loss_model: TraupelLossModel, p_t0, t_t0, p_downstream, RPM):
+        """Make an initial pressure/entropy estimate feasible for the turbine's initial solution branch.
+         Energy and continuity bound stator temperature and mixed-out rotor temperature. When necessary, reduce
+          guessed entropy rises inside those bounds or try nearby pressures, then check the complete trial state.
+           Final entropy rises are still solved against the unchanged loss model.
+
+        :param array_like initial_solution: Predicted p_1 and three entropy estimates; it is not modified.
+        :param Turbine1D turbine: Turbine object with fixed geometry and on-design sizing results.
+        :param IdealGas gas: Working-gas properties.
+        :param TraupelLossModel loss_model: Loss model used to check the complete trial state.
+        :param float p_t0: Target inlet total pressure, Pa.
+        :param float t_t0: Target inlet total temperature, K.
+        :param float p_downstream: Target downstream static pressure, Pa.
+        :param float RPM: Target rotor speed, 1/min.
+        :return: Feasible initial estimate, or the original estimate if repair is unsuccessful.
+        :rtype: numpy.ndarray
+        """
+
+        # Check the same initial branch as analyse_turbine: the rotor starts unchoked for either turbine type.
+        initial_solution_estimate = np.array(initial_solution, dtype=float, copy=True)
+        initial_stator_choked = turbine.analysis_results_at_design_point["M_s1"] > 1
+        solution_branch = "CSUR" if initial_stator_choked else "USUR"
+        # Calculate tangential blade speed u at the requested RPM and stored Euler radius.
+        u = 2 * np.pi * RPM / 60 * turbine.R_Euler
+        known_analysis_results = dict(T_t0=t_t0, p_t0=p_t0, p_2=p_downstream,
+            RPM=RPM, omega=2 * np.pi * RPM / 60, u=u, C_rotor=0.0, entropy_fraction_at_rotor_throat=0.0)
+
+        # Check whether a complete trial flow and loss calculation returns finite pressure and entropy updates.
+        def is_initial_solution_feasible(solution_estimate):
+            # Evaluate the existing flow model without accepting an invalid trial state as a usable initial guess.
+            try:
+                # Treat invalid floating-point operations as failed trial states during this feasibility check.
+                with np.errstate(over="raise", invalid="raise", divide="raise"):
+                    calculated_solution = self.__calculate_new_state(
+                        solution_estimate, known_analysis_results.copy(), turbine, gas, loss_model, solution_branch)[0]
+                return np.all(np.isfinite(calculated_solution))
+            # Mark model or arithmetic failures as an infeasible initial guess so other repairs can be tried.
+            except (ValueError, RuntimeError, ArithmeticError):
+                return False
+
+        # Keep an already feasible estimate unchanged; leave a nonfinite input to the normal solver failure handling.
+        if not np.all(np.isfinite(initial_solution_estimate)) or is_initial_solution_feasible(initial_solution_estimate):
+            return initial_solution_estimate
+
+        # For a choked stator, its throat fixes massflow. For an unchoked stator, recalculate massflow from the guessed
+        # station 1 state at the prescribed angle for each trial.
+        admitted_annulus_area = turbine.admission_fraction * np.pi * (turbine.R_tip**2 - turbine.R_hub**2)
+        critical_massflow_parameter = np.sqrt(gas.gamma / gas.R) * (2 / (gas.gamma + 1)) ** (
+            (gas.gamma + 1) / (2 * (gas.gamma - 1)))
+        mdot_ch_stator = turbine.A_throat_stator * p_t0 / np.sqrt(t_t0) * critical_massflow_parameter
+        alpha_1 = turbine.analysis_results_at_design_point["alpha_1"]
+
+        # Try the predicted pressure first. Entropy reductions are initial-guess repairs; they do not cap losses.
+        for pressure_estimate_multiplier in (1.0, 0.8, 1.2, 0.5, 2.0):
+            inter_row_to_inlet_total_pressure_ratio = np.clip(
+                initial_solution_estimate[0] / p_t0 * pressure_estimate_multiplier, 1e-12, 1 - 1e-12)
+            p_1 = inter_row_to_inlet_total_pressure_ratio * p_t0
+            T_1_ideal = t_t0 * inter_row_to_inlet_total_pressure_ratio ** (gas.R / gas.Cp)
+            # The positive quadratic root enforces v_1_axial <= v_1. It is the limiting temperature when the entire
+            # stator outlet velocity is axial; an unchoked stator only needs T_1 < T_t0 here.
+            if initial_stator_choked:
+                # Continuity gives v_1_axial = stator_axial_velocity_per_temperature*T_1.
+                stator_axial_velocity_per_temperature = mdot_ch_stator * gas.R / (admitted_annulus_area * p_1)
+                T_1_max = 2 * t_t0 / (1 + np.sqrt(1 + 2 * stator_axial_velocity_per_temperature**2 * t_t0 / gas.Cp))
+            # For an unchoked stator, the initial temperature limit is the inlet total temperature.
+            else:
+                T_1_max = t_t0
+            stator_entropy_limit = gas.Cp * np.log(T_1_max / T_1_ideal)
+            # Skip a pressure estimate that leaves no positive stator entropy allowance.
+            if stator_entropy_limit <= 0:
+                continue
+            # Try progressively smaller stator entropy guesses before moving to another pressure estimate.
+            for stator_entropy_estimate_multiplier in (1.0, 0.8, 0.5, 0.2):
+                delta_s_stator = min(max(initial_solution_estimate[1] * stator_entropy_estimate_multiplier, 0.0),
+                    0.98 * stator_entropy_limit)
+                T_1 = T_1_ideal * np.exp(delta_s_stator / gas.Cp)
+                v_1_squared = 2 * gas.Cp * (t_t0 - T_1)
+                trial_massflow = (mdot_ch_stator if initial_stator_choked
+                    else admitted_annulus_area * p_1 / (gas.R * T_1) * np.sqrt(v_1_squared) * np.cos(alpha_1))
+                v_1_axial = trial_massflow * gas.R * T_1 / (admitted_annulus_area * p_1)
+                v_1_tangential = np.copysign(np.sqrt(max(0.0, v_1_squared - v_1_axial**2)), alpha_1)
+                T_tr1 = T_1 + (v_1_axial**2 + (v_1_tangential - u) ** 2) / (2 * gas.Cp)
+
+                # Bound total rotor entropy by w_2_axial <= w_2, using rothalpy and mixed-out continuity at p_2. Leave
+                # an inward margin in the repaired guess so finite differences do not start on the boundary. Mixed-out
+                # continuity gives w_2_axial = rotor_axial_velocity_per_temperature*T_2.
+                rotor_axial_velocity_per_temperature = trial_massflow * gas.R / (admitted_annulus_area * p_downstream)
+                T_2_max = 2 * T_tr1 / (1 + np.sqrt(1 + 2 * rotor_axial_velocity_per_temperature**2 * T_tr1 / gas.Cp))
+                T_2_ideal = T_1 * (p_downstream / p_1) ** (gas.R / gas.Cp)
+                rotor_total_entropy_limit = gas.Cp * np.log(T_2_max / T_2_ideal)
+                # Skip a trial state that leaves no positive combined rotor entropy allowance.
+                if rotor_total_entropy_limit <= 0:
+                    continue
+                delta_s_rotor = min(max(initial_solution_estimate[2], 0.0), 0.9 * rotor_total_entropy_limit)
+                delta_s_rotor_additional = min(
+                    max(initial_solution_estimate[3], 0.0), 0.98 * (rotor_total_entropy_limit - delta_s_rotor))
+                repaired_initial_solution = np.array([p_1, delta_s_stator, delta_s_rotor, delta_s_rotor_additional])
+                # Return the repaired estimate only after the complete flow and loss calculation is feasible.
+                if is_initial_solution_feasible(repaired_initial_solution):
+                    return repaired_initial_solution
+        return initial_solution_estimate
+
+    def plot_turbine_map(self, sweep_results=None, eta_type="eta_tt", plot_unstarted_regions=False,
+                         plot_choked_rotor=False, plot_choked_stator=False, plot_unchoked_stator=False,
+                         RPM_to_plot=None):
+        """A method to plot corrected massflow, power and efficiency against total-to-static PR, with one figure for
+         each stored inlet total temperature. Massflow curves are solid, shaft-power curves dashed and efficiency
+          curves dotted. All three use the same RPM colour. Optional choking and starting subplots
+           show each sampled PR/RPM point starting/choking state separately.
+
+        :param list or None sweep_results: Grids returned by sweep_over_Tt0_PR_RPM, or None to use self.sweep_results.
+        :param str eta_type: Efficiency result key: eta_tt, eta_ts, eta_poly_tt or eta_poly_ts.
+        :param bool plot_unstarted_regions: Boolean whether the turbine starting region subplot is shown. Converged
+         points with started_turbine=False are coloured; True or skipped checks are white.
+        :param bool plot_choked_rotor: Boolean whether choked rotor regions are ploted.
+        :param bool plot_choked_stator: Boolean whether choked stator regions are ploted. Usually selected for a
+         subsonic turbine to highlight departure from its intended unchoked stator operation. Default False.
+        :param bool plot_unchoked_stator: Boolean whether unchoked stator regions are coloured. Usually selected for a
+         supersonic turbine to highlight departure from its intended choked stator operation.
+        :param array_like or None RPM_to_plot: Optional subset of stored RPM curves to draw. Region panels always
+         use the entire stored grid. None draws every RPM curve.
+        :return: None. All figures are displayed with matplotlib.pyplot.show.
+        :raises ValueError: If no sweep is available, grid shapes disagree or the efficiency/RPM selection is invalid.
+        """
+
+        # Retrieve the stored sweep when no explicit results were supplied, and select the efficiency axis title.
+        sweep_results = self.sweep_results if sweep_results is None else sweep_results
+        efficiency_labels = {"eta_tt": "Total-to-total isentropic efficiency [%]",
+            "eta_ts": "Total-to-static isentropic efficiency [%]",
+            "eta_poly_tt": "Total-to-total polytropic efficiency [%]",
+            "eta_poly_ts": "Total-to-static polytropic efficiency [%]"}
+        # Require a stored sweep and one of the supported efficiency result keys.
+        if sweep_results is None or len(sweep_results) != 4 or eta_type not in efficiency_labels:
+            raise ValueError("Provide sweep results and select eta_tt, eta_ts, eta_poly_tt or eta_poly_ts.")
+        inlet_total_temperature_grid, RPM_grid, PR_grid, operating_point_results_grid = sweep_results
+        # Check that performance results and all coordinate grids have the same three-dimensional shape.
+        if np.ndim(operating_point_results_grid) != 3 or any(
+            np.shape(sweep_coordinate_grid) != np.shape(operating_point_results_grid)
+            for sweep_coordinate_grid in (inlet_total_temperature_grid, RPM_grid, PR_grid)):
+            raise ValueError("All sweep grids must have the same three-dimensional shape.")
+        RPM_values = np.asarray(RPM_grid[0, :, 0], dtype=float)
+        selected_RPM_indices = np.arange(RPM_values.size)
+        # Restrict performance curves to the requested RPM values when the user supplies a selection.
+        if RPM_to_plot is not None:
+            requested_RPM_values = np.atleast_1d(np.asarray(RPM_to_plot, dtype=float))
+            # Reject an empty selection or RPM values that are absent from the stored sweep.
+            if not requested_RPM_values.size or not np.all(np.isin(requested_RPM_values, RPM_values)):
+                raise ValueError("RPM_to_plot must select stored RPM values.")
+            selected_RPM_indices = np.flatnonzero(np.isin(RPM_values, requested_RPM_values))
+
+        # Convert sampled PR and RPM values to cell edges for the region panels.
+        def calculate_region_cell_edges(sample_coordinates):
+            # Give a single sample a finite plotting width when no neighbouring sample defines its edges.
+            if len(sample_coordinates) == 1:
+                single_sample_half_width = max(abs(sample_coordinates[0]) * 0.025, 0.25)
+                return np.array([sample_coordinates[0] - single_sample_half_width,
+                        sample_coordinates[0] + single_sample_half_width])
+            return np.r_[sample_coordinates[0] - (sample_coordinates[1] - sample_coordinates[0]) / 2,
+                (sample_coordinates[:-1] + sample_coordinates[1:]) / 2,
+                sample_coordinates[-1] + (sample_coordinates[-1] - sample_coordinates[-2]) / 2]
+
+        # Select the requested classifications. Each is a separate transparent layer in its PR/RPM panel. Use vertical
+        # and horizontal hatches for stator states. Opposite diagonals distinguish rotor choking from unstarted flow.
+        # Each definition stores its enable flag, analysis result key, selected flag value, legend label, colour and
+        # hatch pattern, in that order.
+        region_plot_definitions = ((plot_choked_stator, "stator_choked", True, "Stator choked", "#639ac3", "|||"),
+            (plot_unchoked_stator, "stator_choked", False, "Stator unchoked", "#60a374", "---"),
+            (plot_choked_rotor, "rotor_choked", True, "Rotor choked", "#ed9c42", "\\" * 3),
+            (plot_unstarted_regions, "started_turbine", False, "Turbine not started", "#d96948", "///"))
+        region_panel_definitions = []
+        # Include a choking panel when at least one stator or rotor choking classification is requested.
+        if plot_choked_stator or plot_unchoked_stator or plot_choked_rotor:
+            region_panel_definitions.append(
+                ("Choking regions", region_plot_definitions[:3], "No selected choking state for plotting"))
+        # Include the starting panel only when starting regions were requested.
+        if plot_unstarted_regions:
+            region_panel_definitions.append(("Turbine started regions", region_plot_definitions[3:], "Turbine started"))
+        number_of_region_panels = len(region_panel_definitions)
+        # Create a separate map and region panels for every stored inlet total temperature.
+        for temperature_index in range(operating_point_results_grid.shape[0]):
+            temperature_results_grid = operating_point_results_grid[temperature_index]
+            inlet_total_temperature = float(inlet_total_temperature_grid[temperature_index, 0, 0])
+            p_downstream = float(temperature_results_grid.flat[0][0]["p_2"])
+            PR_values = np.asarray(PR_grid[temperature_index, 0], dtype=float)
+            PR_cell_edges = calculate_region_cell_edges(PR_values)
+            RPM_cell_edges = calculate_region_cell_edges(RPM_values)
+            # Extract one performance array per quantity, with RPM along rows and PR along columns.
+            performance_result_keys = ("mdot_corrected", "P_shaft", eta_type)
+            corrected_massflow_grid, shaft_power_grid, efficiency_grid = [
+                np.array([[grid_point_results[0].get(result_key) for grid_point_results in RPM_curve_results]
+                        for RPM_curve_results in temperature_results_grid],
+                    dtype=float) for result_key in performance_result_keys]
+            converged_operating_point_mask = np.array(
+                [[grid_point_results[0].get("converged", False) for grid_point_results in RPM_curve_results]
+                    for RPM_curve_results in temperature_results_grid], dtype=bool)
+            (corrected_massflow_grid[~converged_operating_point_mask],
+                shaft_power_grid[~converged_operating_point_mask],
+                efficiency_grid[~converged_operating_point_mask]) = (np.nan, np.nan, np.nan)
+
+            # Keep the original three-axis curve style above the optional PR/RPM region panels.
+            map_figure, subplot_axes = plt.subplots(
+                1 + number_of_region_panels, 1, sharex=True, figsize=(12.4, 6.0 + 2.8 * number_of_region_panels),
+                gridspec_kw={"height_ratios": [3.2] + [1.2] * number_of_region_panels, "hspace": 0.48})
+            subplot_axes = np.atleast_1d(subplot_axes)
+            corrected_massflow_axis = subplot_axes[0]
+            shaft_power_axis = corrected_massflow_axis.twinx()
+            efficiency_axis = corrected_massflow_axis.twinx()
+            efficiency_axis.spines["right"].set_position(("outward", 65))
+            map_figure.subplots_adjust(left=0.09, right=0.79, bottom=0.09 if number_of_region_panels else 0.15, top=0.92)
+            # Draw corrected massflow, shaft power and efficiency for each selected RPM curve.
+            for displayed_curve_index, RPM_index in enumerate(selected_RPM_indices):
+                # Preserve NaN gaps instead of connecting curves across failed operating points.
+                (corrected_massflow_curve,) = corrected_massflow_axis.plot(PR_values, corrected_massflow_grid[RPM_index], "-")
+                (shaft_power_curve,) = shaft_power_axis.plot(
+                    PR_values, shaft_power_grid[RPM_index] * 1e-3, "--", color=corrected_massflow_curve.get_color())
+                efficiency_axis.plot(PR_values, efficiency_grid[RPM_index] * 100, ":",
+                    color=corrected_massflow_curve.get_color(), linewidth=corrected_massflow_curve.get_linewidth())
+                # Label RPM on the shaft-power curve, using integers and staggered positions as in the saved maps.
+                converged_power_indices = np.flatnonzero(np.isfinite(shaft_power_grid[RPM_index]))
+                # Place an RPM label only when the shaft-power curve contains at least one converged value.
+                if converged_power_indices.size:
+                    RPM_label_PR_index = converged_power_indices[int((displayed_curve_index + 0.5)
+                            / len(selected_RPM_indices) * (converged_power_indices.size - 1))]
+                    align_RPM_label_right = displayed_curve_index >= len(selected_RPM_indices) / 2
+                    shaft_power_axis.annotate(f"{RPM_values[RPM_index]:.0f} RPM",
+                        (PR_values[RPM_label_PR_index], shaft_power_grid[RPM_index, RPM_label_PR_index] * 1e-3),
+                        xytext=(-3 if align_RPM_label_right else 3, 5),
+                        ha="right" if align_RPM_label_right else "left",
+                        textcoords="offset points", color=shaft_power_curve.get_color(), fontsize=8)
+            corrected_massflow_axis.set(xlabel="" if number_of_region_panels else "Total-to-static pressure ratio [-]",
+                xlim=(PR_cell_edges[0], PR_cell_edges[-1]), ylabel="Corrected massflow [kg/s]",
+                title=f"Turbine PR - corrected massflow map for T_t0={inlet_total_temperature:g} K and p_2={p_downstream/1e5:g} bar")
+            shaft_power_axis.set_ylabel("Turbine shaft power [kW]")
+            efficiency_axis.set_ylabel(efficiency_labels[eta_type])
+            corrected_massflow_axis.minorticks_on()
+            corrected_massflow_axis.grid(True, which="major", alpha=0.6)
+            corrected_massflow_axis.grid(True, which="minor", linestyle="--", alpha=0.25)
+            corrected_massflow_axis.legend(handles=[Line2D([], [], color=".35", label="Corrected massflow"),
+                    Line2D([], [], color=".35", linestyle="--", label="Shaft power"),
+                    Line2D([], [], color=".35", linestyle=":", label="Efficiency")], fontsize=8, loc="upper left")
+            # Explain an empty performance map when no operating point converged at this inlet temperature.
+            if not np.any(converged_operating_point_mask):
+                corrected_massflow_axis.text(
+                    0.5, 0.5, "No converged operating points", transform=corrected_massflow_axis.transAxes, ha="center")
+
+            # Draw every sampled operating point in its own PR/RPM cell. Light grey denotes failed meanline points in
+            # both panels. In the starting panel, darker grey distinguishes failed starting checks;
+            # started_turbine=True and skipped checks remain white.
+            for region_panel_index, (region_axis,
+                (region_panel_title, panel_region_plot_definitions,
+                 white_region_legend_label)) in enumerate(zip(subplot_axes[1:], region_panel_definitions)):
+                # Background values are 0 for meanline failure, 1 for converged white cells, and 2 for a failed
+                # starting check. Coloured state layers are drawn over this background afterward.
+                region_background_states = converged_operating_point_mask.astype(int)
+                # Only the starting panel uses the diagnostic error message. A skipped check has no message and keeps
+                # its white background; a failed check must also have a converged meanline solution.
+                if panel_region_plot_definitions[0][1] == "started_turbine":
+                    failed_starting_check_mask = np.array([[converged_operating_point_mask[grid_RPM_index, grid_PR_index]
+                                and temperature_results_grid[grid_RPM_index, grid_PR_index][0].get("starting_analysis_message")
+                                is not None for grid_PR_index in range(PR_values.size)]
+                            for grid_RPM_index in range(RPM_values.size)], dtype=bool)
+                    region_background_states[failed_starting_check_mask] = 2
+                region_axis.pcolormesh(PR_cell_edges,
+                    RPM_cell_edges, region_background_states, cmap=ListedColormap(["#e7e7e7", "white", "#a6a6a6"]),
+                    vmin=-0.5, vmax=2.5, shading="flat", rasterized=True)
+                region_legend_handles = [Patch(facecolor="#e7e7e7", edgecolor=".8", label="Meanline model did not converge"),
+                    Patch(facecolor="white", edgecolor=".8", label=white_region_legend_label)]
+                # Add a separate legend entry when starting diagnostics failed at any converged point.
+                if np.any(region_background_states == 2):
+                    region_legend_handles.append(
+                        Patch(facecolor="#a6a6a6", edgecolor=".6", label="Turbine starting check did not succeed"))
+                # Draw each enabled state as its own colour and hatch layer on the current region panel.
+                for (plot_region_enabled, result_key, region_flag_value,
+                    region_legend_label, region_colour, region_hatch) in panel_region_plot_definitions:
+                    # Skip region definitions that the user did not request.
+                    if not plot_region_enabled:
+                        continue
+                    # Mask failed points before drawing a state. A choked high-RPM cell must not colour a lower-RPM
+                    # cell at the same PR. Failed starting checks retain their darker background.
+                    region_operating_point_mask = np.array([[converged_operating_point_mask[grid_RPM_index, grid_PR_index]
+                                and temperature_results_grid[grid_RPM_index, grid_PR_index][0].get(result_key)
+                                is region_flag_value for grid_PR_index in range(PR_values.size)]
+                            for grid_RPM_index in range(RPM_values.size)], dtype=bool)
+                    region_cell_polygons = [[(PR_cell_edges[grid_PR_index], RPM_cell_edges[grid_RPM_index]),
+                            (PR_cell_edges[grid_PR_index + 1], RPM_cell_edges[grid_RPM_index]),
+                            (PR_cell_edges[grid_PR_index + 1], RPM_cell_edges[grid_RPM_index + 1]),
+                            (PR_cell_edges[grid_PR_index], RPM_cell_edges[grid_RPM_index + 1])]
+                        for grid_RPM_index, grid_PR_index in np.argwhere(region_operating_point_mask)]
+                    # Keep each state's colour and hatch as a separate layer. Simultaneous stator and rotor
+                    # classifications can overlap in a choking cell; starting is shown in its own panel.
+                    if region_cell_polygons:
+                        region_axis.add_collection(PolyCollection(region_cell_polygons, facecolor=region_colour,
+                                edgecolor=region_colour, linewidth=0, alpha=0.22, hatch=region_hatch, rasterized=True))
+                        region_legend_handles.append(Patch(facecolor=region_colour,
+                                edgecolor=region_colour, alpha=0.22, hatch=region_hatch, label=region_legend_label))
+                region_axis.set(xlabel=("Total-to-static pressure ratio [-]" if region_panel_index == number_of_region_panels - 1
+                        else ""), xlim=(PR_cell_edges[0], PR_cell_edges[-1]),
+                    ylim=(RPM_cell_edges[0], RPM_cell_edges[-1]), ylabel="RPM", title=region_panel_title)
+                region_axis.grid(which="major", alpha=0.15)
+                region_axis.ticklabel_format(axis="y", style="plain", useOffset=False)
+                region_axis.legend(handles=region_legend_handles,
+                    loc="upper center", bbox_to_anchor=(0.5, -0.28), ncol=2, fontsize=8, frameon=False)
+        # Display every temperature figure together and keep the plotting method's return value as None.
+        plt.show()

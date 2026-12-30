@@ -3,6 +3,7 @@ from RocketTurbines.Turbine1D import Turbine1D
 from RocketTurbines.IdealGas import IdealGas
 from RocketTurbines.TraupelLossModel import TraupelLossModel
 from RocketTurbines.SupersonicTurbine import SupersonicTurbine
+from RocketTurbines.TurbineMap import TurbineMap
 from RocketTurbines.GA_optimizer.optimization_functions import optimize_turbine
 from RocketTurbines.GA_optimizer.Smith_chart import plot_Smith_chart
 
@@ -40,7 +41,7 @@ SupersonicStatorNozzle_arguments = dict(
 # And for SupersonicRotorBlades, with boundary-layer calculations enabled.
 SupersonicRotorBlades_arguments = dict(
     number_of_nodes=51, calculate_starting=False, calculate_boundary_layer=True,
-    use_leading_edge_entry_correction=False)
+    use_leading_edge_entry_correction=True)
 
 # Create SupersonicTurbine object
 supersonic_turbine = SupersonicTurbine(
@@ -60,6 +61,57 @@ supersonic_turbine.turbine_meanline.print_geometry()
 supersonic_turbine.plot_3D_geometry()
 # Plot 2D geometry of the blades
 supersonic_turbine.plot_2D_geometry(number_of_rotor_blades=10)
+
+# It is possible to analyse Turbine1D at off-design operating point. Example below will evaluate its performance with
+# nitrogen at room total inlet temperature, design total-to-static PR, 30,000 RPM and downstream static pressure of
+# 1 bar. First get the design total to static PR.
+design_analysis_results = supersonic_turbine.turbine_meanline.analysis_results_at_design_point
+design_PR_ts = design_analysis_results["p_t0"] / design_analysis_results["p_2"]
+# Create TurbineMap object
+turbine_map = TurbineMap()
+# Create TraupelLossModel with medium incidence loss and suppressed extrapolation warnings during solves.
+off_design_loss_model = TraupelLossModel(extrapolation_method="closest", rotor="impulse_high_M",
+                                        incidence_loss="medium", warn_on_extrapolation=False)
+# Create IdealGas object representing nitrogen.
+nitrogen_T_t0 = 293.15
+nitrogen_p_2 = 1e5
+nitrogen_p_t0 = design_PR_ts * nitrogen_p_2
+nitrogen_gas = IdealGas(T_max=nitrogen_T_t0, T_min=100., species=["N2"], mass_fractions=[1.],
+                        P_max=nitrogen_p_t0, P_min=nitrogen_p_2)
+# Create initial solution vector. Entropy is scaled by half of Cp ratio.
+nitrogen_p_1_estimate = design_analysis_results["p_1"] * nitrogen_p_t0 / design_analysis_results["p_t0"]
+nitrogen_entropy_estimate_scale = 0.5 * nitrogen_gas.Cp / gas.Cp
+nitrogen_initial_solution = np.array([nitrogen_p_1_estimate,
+    design_analysis_results["delta_s_stator"] * nitrogen_entropy_estimate_scale,
+    design_analysis_results["delta_s_rotor"] * nitrogen_entropy_estimate_scale,
+    design_analysis_results["delta_s_rotor_additional"] * nitrogen_entropy_estimate_scale])
+# Finally calculate the off-design point. Turbine starting check use the LE correction enabled during sizing above.
+nitrogen_analysis_results, nitrogen_blade_row_results, nitrogen_loss_analysis_results = \
+    turbine_map.analyse_turbine(
+        turbine=supersonic_turbine.turbine_meanline, gas=nitrogen_gas, loss_model=off_design_loss_model,
+        initial_solution=nitrogen_initial_solution, p_t0=nitrogen_p_t0, t_t0=nitrogen_T_t0,
+        p_downstream=nitrogen_p_2, RPM=30e3, starting_limit_check=True,
+        LE_correction_for_starting=True, entropy_fraction_at_rotor_throat=0.)
+# Print performance only for a converged point.
+print("Nitrogen off-design analysis converged:", nitrogen_analysis_results["converged"])
+if nitrogen_analysis_results["converged"]:
+    print("Nitrogen shaft power [W]:", nitrogen_analysis_results["P_shaft"])
+    print("Nitrogen total-to-total isentropic efficiency:", nitrogen_analysis_results["eta_tt"])
+# Otherwise report why the operating point could not be calculated.
+else:
+    print("Nitrogen off-design failure:", nitrogen_analysis_results["failure_reason"])
+
+# It is also possible to make a sweep map for the same turbine using oxygen-water vapor gas at 900 K. The downstream static
+# pressure is held at design point value.
+map_sweep_results = turbine_map.sweep_over_Tt0_PR_RPM(
+    turbine=supersonic_turbine.turbine_meanline, gas=gas, loss_model=off_design_loss_model, t_t0_array=[900.],
+    PR_array=np.arange(1.5, 20.5, 0.5), RPM_array=np.arange(10e3, 40e3 + 500, 500),
+    p_downstream=design_analysis_results["p_2"], starting_limit_check=True,
+    LE_correction_for_starting=True, no_threads=None, entropy_fraction_at_rotor_throat=0.)
+# Plot results for RPM increasing in steps of 5000. Show choked and started turbine regions.
+turbine_map.plot_turbine_map(
+    sweep_results=map_sweep_results, eta_type="eta_tt", plot_unstarted_regions=True,
+    plot_choked_stator=True, plot_choked_rotor=True, RPM_to_plot=np.arange(10e3, 40e3 + 5e3, 5e3))
 
 # The code also has functionality to generate Smith diagrams by exploring efficiency over flow and work coefficients
 # while keeping the other meanline inputs fixed.
