@@ -50,6 +50,12 @@ With kind regards, Jan
       - [Single de Laval nozzle](#single-de-laval-nozzle)
     - [Stored results, residuals and feasibility checks](#stored-results-residuals-and-feasibility-checks)
     - [Validity limits and failures](#validity-limits-and-failures)
+  - [TurbineMap](#turbinemap)
+    - [Off-design operating-point analysis and numerical solution](#off-design-operating-point-analysis-and-numerical-solution)
+    - [Off-design meanline flow calculation](#off-design-meanline-flow-calculation)
+    - [Solution branches](#solution-branches)
+    - [Rotor starting diagnostic](#rotor-starting-diagnostic)
+    - [Sweeps, stored results and plotting](#sweeps-stored-results-and-plotting)
   - [GA_optimizer: optimization_functions and scouting_functions](#ga_optimizer-optimization_functions-and-scouting_functions)
     - [Smith chart](#smith-chart)
 - [Tool Validation](#tool-validation)
@@ -89,8 +95,10 @@ The repository is organised as follows:
   loss model classes.
 - `RocketTurbines/SupersonicTurbine.py` defines `SupersonicTurbine`, which couples `Turbine1D` to
   `SupersonicStatorNozzle` and `SupersonicRotorBlade` from the `SupersonicTurbineBlading` library.
+- `RocketTurbines/TurbineMap.py` defines `TurbineMap` for off-design analysis and temperature/PR/RPM sweeps at fixed geometry.
 - `RocketTurbines/RelaxedAitken.py` supplies the bounded, adaptively relaxed fixed-point solver used by `Turbine1D` and
   `SupersonicTurbine`.
+- `RocketTurbines/RelaxedNewton.py` supplies the bounded relaxed Newton fallback used by `TurbineMap`.
 - `RocketTurbines/GA_optimizer/` contains design-domain scouting and mixed-variable GA optimization functions.
 - `example.py` demonstrates sizing a partial-admission impulse turbine with a water-vapour/oxygen mixture.
 - `docs/figures/` contains the empirical-coefficient plots, supersonic nozzle diagrams and example output shown below.
@@ -101,7 +109,7 @@ The repository is organised as follows:
 
 The current workflows include design-point sizing. Meanline results are stored in the `Turbine1D` object;
 `SupersonicTurbine` additionally stores the coupled meanline object, nozzle and rotor shapes, and packing margins.
-Independent off-design analysis and performance-map creation are not yet implemented.
+`TurbineMap` uses the stored geometry for independent off-design analysis and performance-map creation.
 
 The Python interface uses SI units. Pressures are in Pa, temperatures in K, mass flow in kg/s, shaft
 power in W, lengths in m, specific enthalpy in J/kg and specific entropy in J/(kg K). Rotational speed is in RPM.
@@ -1576,6 +1584,604 @@ Invalid inputs or violated construction assumptions raise `ValueError`; missing 
 The bounded Aitken solver raises `RuntimeError` for nonfinite values, stagnation or failure to converge within its
 iteration limit. Positive packing excesses or negative spacing margins can remain as reported coefficients after a
 successful solve and must still be addressed by the engineer or outer optimizer when selecting the design.
+
+### TurbineMap
+
+`TurbineMap` in `RocketTurbines/TurbineMap.py` calculates off-design operating points for a fixed `Turbine1D` geometry.
+`analyse_turbine` calculates one operating point, `sweep_over_Tt0_PR_RPM` calculates a grid of operating points, and
+`plot_turbine_map` plots the stored results. [`example.py`](example.py) demonstrates all three methods, including
+operation with a different `IdealGas` mixture from the one used for on-design sizing.
+
+#### Off-design operating-point analysis and numerical solution
+
+`analyse_turbine` takes `turbine`, `gas`, `loss_model`, `p_t0`, `t_t0`, `p_downstream`, `RPM` and
+`starting_limit_check`. Here `p_downstream` is the static pressure `p_2`. Shaft power and `mdot_total` are calculated
+outputs. The supplied `turbine` must contain the stored on-design results and throat geometry: `A_throat_stator`,
+`A_exit_stator` and `A_throat_rotor`. `SupersonicTurbine` can supply these attributes during coupling.
+
+The solution vector contains inter-row pressure and three entropy rises:
+
+```math
+\mathbf{x}=[p_1,\;\Delta s_S,\;\Delta s_R,\;\Delta s_{R,\mathrm{additional}}],\qquad
+\mathbf{r}(\mathbf{x})=F(\mathbf{x})-\mathbf{x}=\mathbf{0}.
+```
+
+These entropy components are `delta_s_stator`, `delta_s_rotor` and `delta_s_rotor_additional`.
+`__calculate_new_state` implements $`F`$: it reconstructs the flow for the trial vector, updates `p_1` by matching
+stator and rotor, and calls `TraupelLossModel.calculate_entropy_increase` to get the three updated entropy estimates.
+Pressure and entropy are solved simultaneously; `TraupelLossModel` therefore receives trial flow states during
+iterations. `initial_solution` contains initial solution guess, or can be `None` to use the stored on-design results.
+
+`__solve_solution_branch` keeps the assumed choking states of blade rows fixed throughout a numerical solve.
+A combination of choked/unchoked blade rows is called here a solution branch. `__solve_solution_branch` first calls
+`solve_with_relaxed_aitken`. If needed, `least_squares(method="dogbox")` starts from the best Aitken estimate;
+the second fallback, `solve_with_relaxed_newton`, starts from the original `initial_solution`. Relaxed Newton
+uses finite-difference derivatives and underrelaxation to shorten infeasible or non-improving steps. `check_solution`
+applies the same physical and residual checks to all three solvers: the pressure residual must be below $`10^{-3}`$ Pa and
+each entropy residual below $`10^{-3}`$ J/(kg K) in absolute value.
+
+```text
+Off-design analysis logic diagram:
+ TurbineMap.analyse_turbine
+   |
+   +--> Validate imposed conditions, throat entropy fraction and initial_solution
+   |      Invalid input --> raise ValueError before the numerical solve
+   |      initial_solution=None --> use the stored on-design solution
+   |      x = [p_1, delta_s_stator, delta_s_rotor, delta_s_rotor_additional]
+   |      Prepare solution scales, bounds and result dictionaries
+   |
+   +--> Select initial_solution_branch from the stored on-design M_s1
+   |      M_s1 > 1 --> CSUR; otherwise --> USUR
+   |      C/U = choked/unchoked; S/R = stator/rotor
+   |
+   +--> __solve_solution_branch(initial_solution_branch, initial_solution, ...)
+   |      |
+   |      +--> FIXED-BRANCH ITERATIONS ---------------------------------------------+
+   |      |      calculate_new_solution(x)                                         |
+   |      |        |                                                              |
+   |      |        v                                                              |
+   |      |      __calculate_new_state(x, ..., solution_branch)                    |
+   |      |        +--> Stator state from p_1 and trial delta_s_stator             |
+   |      |        +--> Shared mdot and stator outlet angle from its assumed branch |
+   |      |        +--> Rotor inlet velocity triangle and relative total temperature|
+   |      |        +--> Rotor outlet and updated p_1 from its assumed branch       |
+   |      |        +--> Turbine1D._calculate_inlet_velocity                        |
+   |      |        +--> Turbine1D.__calculate_blade_rows_outlet_velocities          |
+   |      |        +--> Turbine1D.__calculate_blade_row_flow_state                  |
+   |      |        +--> TraupelLossModel.calculate_entropy_increase                |
+   |      |        |      Return three updated entropy rises and loss results      |
+   |      |        +--> Correct mixed-out whirl sign and reevaluate losses if needed|
+   |      |        +--> Return F(x), analysis_results, blade_row_results,            |
+   |      |                   Traupel_loss_analysis_results                        |
+   |      |        |                                                              |
+   |      |        v                                                              |
+   |      |      Fixed-point update F(x); residual for fallback solvers = F(x)-x ---+
+   |      |
+   |      +--> solve_with_relaxed_aitken from initial_solution
+   |      |      Failure or rejected result --> least_squares (dogbox) from best Aitken estimate
+   |      |      Failure or rejected result --> solve_with_relaxed_newton from initial_solution
+   |      |      check_solution validates bounds, finite values and residuals after each solver
+   |      |      All solvers fail --> operating-point failure handler below
+   |      +--> Return converged solution vector x
+   |
+   +--> __calculate_new_state(solution, ...) --> flow, blade-row and loss result dictionaries
+   +--> Set C_rotor: calculate_starting_flow_reduction for supersonic geometry; otherwise zero
+   |
+   +--> __check_solution_branch ----------------------------------------------------+
+   |      Check choking assumptions on the converged state                         |
+   |        +--> Stator: critical back pressure and choked massflow                 |
+   |        +--> Rotor: choked massflow with C_rotor and throat entropy fraction    |
+   |      Assumptions satisfied?                                                   |
+   |        +--> Yes: return accepted branch, three result dictionaries, None       |
+   |        +--> No: select an untried branch; change stator first if both disagree |
+   |               Solve/check the unchoked rotor first for each stator branch     |
+   |               __solve_solution_branch from the SAME original initial_solution |
+   |                 --> __calculate_new_state --> repeat choking checks -----------+
+   |      Numerical failure --> stop this operating point immediately
+   |      All combinations rejected --> return failure_reason; no combination is retried
+   |
+   +--> Accepted branch: calculate shaft power and isentropic/polytropic efficiencies
+   +--> Supersonic geometry AND starting_limit_check AND M_r1 > 1?
+   |      +--> Yes: __check_turbine_starting
+   |      |           +--> __calculate_surface_Mach --> upper/lower surface Mach numbers
+   |      |           +--> calculate_leading_edge_entry_conditions if LE correction is selected
+   |      |           +--> calculate_starting_limit --> starting-limit result
+   |      |           +--> Return starting_analysis_results with flag, limit and surface Mach numbers
+   |      |           Diagnostic failure --> None fields and starting_analysis_message
+   |      +--> No: starting fields remain None
+   |      Starting diagnostics leave the converged meanline flow unchanged
+   +--> Store converged=True, branch flags, corrected massflow and pressure ratios
+   |
+   +--> Operating-point failure handler (numerical failure or rejected branch combinations)
+   |      Set calculated entries in all three result dictionaries to None
+   |      Retain imposed conditions, converged=False and failure_reason
+   |
+   +--> Return (analysis_results, blade_row_results, Traupel_loss_analysis_results)
+          The same tuple structure is returned for converged and handled failed operating points
+```
+
+`__check_solution_branch` checks if the selected solution branch is correct and if needed finds the correct branch and
+its solution. A numerical failure stops the operating point analysis; the algorithm does not skip that branch and accept another
+one. Failed points return calculated entries as `None`, retain the imposed conditions, and set
+`analysis_results["converged"]=False`. `failure_reason` distinguishes `"unconverged solution"` from
+`"no physically feasible solution found for all combinations"`. Invalid inputs raise `ValueError` before the numerical
+solve.
+
+#### Off-design meanline flow calculation
+
+`__calculate_new_state` evaluates one trial `initial_solution` for a fixed `solution_branch`. In the equations below,
+$`p_1`$ is the trial `p_1_initial`, and $`\Delta s_S`$, $`\Delta s_R`$ and $`\Delta s_{R,\mathrm{additional}}`$ are
+the trial `delta_s_stator_initial`, `delta_s_rotor_initial` and `delta_s_rotor_additional`. The updated pressure is
+written $`p_1^{\mathrm{new}}`$; it is returned for the next numerical iteration and does not replace `p_1_initial`
+when calculating the current trial flow.
+
+The fixed admitted annulus area `A_flow`, blade speed `u` and `critical_massflow_parameter`, denoted by $`K_\star`$,
+are
+
+```math
+A_{\mathrm{flow}}=\texttt{admission\_fraction}\,\pi(R_{\mathrm{tip}}^2-R_{\mathrm{hub}}^2),\qquad
+u=\frac{2\pi\,\mathrm{RPM}}{60}R_{\mathrm{Euler}},
+```
+
+```math
+K_\star=\sqrt{\frac{\gamma}{R}}
+\left(\frac{2}{\gamma+1}\right)^{\frac{\gamma+1}{2(\gamma-1)}}.
+```
+
+`alpha_1_reference` is the stored on-design `alpha_1`, and `beta_2_blade_reference` is the stored on-design
+`beta_2_blade`. The throat areas `A_throat_stator` and `A_throat_rotor` already include partial admission.
+
+##### Station 1 and the stator branch
+
+The trial stator entropy rise and conservation of total enthalpy give `T_1`, `h_1`, `rho_1`, `v_1` and `p_t1`:
+
+```math
+T_1=T_{t0}\exp\left[\frac{R\ln(p_1/p_{t0})+\Delta s_S}{c_p}\right],\qquad
+h_1=c_pT_1,\qquad \rho_1=\frac{p_1}{RT_1},
+```
+
+```math
+v_1=\sqrt{2c_p(T_{t0}-T_1)},\qquad
+p_{t1}=p_{t0}\exp\left(-\frac{\Delta s_S}{R}\right),\qquad
+h_{t1}=h_{t0}=c_pT_{t0}.
+```
+
+The assumed stator branch determines the shared massflow `mdot`:
+
+```math
+\dot m=
+\begin{cases}
+A_{\mathrm{flow}}\rho_1v_1\cos\alpha_{1,\mathrm{reference}},&\text{unchoked stator},\\
+A_{\mathrm{throat},S}\dfrac{p_{t0}}{\sqrt{T_{t0}}}K_\star,&\text{choked stator}.
+\end{cases}
+```
+
+Both branches then use continuity to calculate `v_1_axial`, `v_1_tangential` and `alpha_1`:
+
+```math
+v_{1,x}=\frac{\dot m}{A_{\mathrm{flow}}\rho_1},\qquad
+v_{1,\theta}=\operatorname{copysign}\left(\sqrt{v_1^2-v_{1,x}^2},\alpha_{1,\mathrm{reference}}\right),
+```
+
+```math
+\alpha_1=\operatorname{atan2}(v_{1,\theta},v_{1,x}),\qquad
+\cos\alpha_1=\frac{\dot m}{A_{\mathrm{flow}}\rho_1v_1}.
+```
+
+For the unchoked stator this recovers `alpha_1_reference`. For the choked stator, `alpha_1` changes to carry the
+throat massflow. The rotor inlet velocity triangle and relative total conditions follow:
+
+```math
+w_{1,\theta}=v_{1,\theta}-u,\qquad
+w_1=\sqrt{v_{1,x}^2+w_{1,\theta}^2},\qquad
+\beta_1=\operatorname{atan2}(w_{1,\theta},v_{1,x}),
+```
+
+```math
+T_{tr1}=T_1+\frac{w_1^2}{2c_p},\qquad
+p_{tr1}=p_1\left(\frac{T_{tr1}}{T_1}\right)^{c_p/R}.
+```
+
+The incidence supplied to `TraupelLossModel` is
+`incidence = design_analysis_results["beta_1"] - beta_1`, following Traupel's angle convention.
+
+##### Next pressure estimate from the rotor branch
+
+For an **unchoked rotor**, the next pressure estimate must allow the massflow to pass at `beta_2_blade_reference`.
+Continuity at the prescribed `p_2` gives `w_2_blade_over_T_2_blade`, denoted by $`k_R`$:
+
+```math
+k_R=\frac{\dot m R}{A_{\mathrm{flow}}p_2\cos\beta_{2,\mathrm{blade,reference}}},\qquad
+w_{2,\mathrm{blade,required}}=k_RT_{2,\mathrm{blade,required}}.
+```
+
+Substituting this velocity into constant-radius rothalpy conservation gives the positive temperature root
+`T_2_blade_required` and the next `p_1`:
+
+```math
+T_{2,\mathrm{blade,required}}+
+\frac{k_R^2T_{2,\mathrm{blade,required}}^2}{2c_p}=T_{tr1},\qquad
+T_{2,\mathrm{blade,required}}=
+\frac{2T_{tr1}}{1+\sqrt{1+2k_R^2T_{tr1}/c_p}},
+```
+
+```math
+p_1^{\mathrm{new}}=
+p_2\left(\frac{T_1}{T_{2,\mathrm{blade,required}}}\right)^{c_p/R}
+\exp\left(\frac{\Delta s_R}{R}\right).
+```
+
+For a **choked rotor**, `__calculate_new_state` instead inverts the choked massflow relation. Write `C_rotor` as
+$`C_R`$ and `entropy_fraction_at_rotor_throat` as $`f_R`$. The relative total pressure required to carry `mdot`
+and the next `p_1` are
+
+```math
+p_{tr1,\mathrm{required}}=
+\frac{\dot m\sqrt{T_{tr1}}}{(1-C_R)A_{\mathrm{throat},R}K_\star}
+\exp\left(\frac{f_R\Delta s_R}{R}\right),\qquad
+p_1^{\mathrm{new}}=p_{tr1,\mathrm{required}}
+\left(\frac{T_1}{T_{tr1}}\right)^{c_p/R}.
+```
+
+`C_rotor` comes from `calculate_starting_flow_reduction(rotor_R_ratio, gamma)` for supersonic geometry and is zero
+otherwise. Applying this correction to `A_throat_rotor` is an engineering approximation.
+`entropy_fraction_at_rotor_throat=0` recovers an isentropic rotor throat; the stator throat is always isentropic.
+
+##### Station 2 without additional rotor losses
+
+For either rotor branch, the current trial `p_1_initial` and aerodynamic entropy rise determine `T_2_blade` at
+`p_2_blade = p_2`. `Turbine1D.__calculate_blade_row_flow_state` completes `blade_row_results` using these relations:
+
+```math
+T_{2,\mathrm{blade}}=
+T_1\exp\left[\frac{R\ln(p_2/p_1)+\Delta s_R}{c_p}\right],\qquad
+h_{2,\mathrm{blade}}=c_pT_{2,\mathrm{blade}},\qquad
+\rho_{2,\mathrm{blade}}=\frac{p_2}{RT_{2,\mathrm{blade}}}.
+```
+
+Constant-radius rothalpy and continuity determine `w_2_blade` and `w_2_blade_axial`:
+
+```math
+w_{2,\mathrm{blade}}=\sqrt{2c_p(T_{tr1}-T_{2,\mathrm{blade}})},\qquad
+w_{2,\mathrm{blade},x}=\frac{\dot m}{A_{\mathrm{flow}}\rho_{2,\mathrm{blade}}}.
+```
+
+The blade-row reconstruction selects the negative relative tangential direction:
+
+```math
+w_{2,\mathrm{blade},\theta}=
+-\sqrt{w_{2,\mathrm{blade}}^2-w_{2,\mathrm{blade},x}^2},\qquad
+\beta_{2,\mathrm{blade}}=
+\operatorname{atan2}(w_{2,\mathrm{blade},\theta},w_{2,\mathrm{blade},x}).
+```
+
+Thus $`\cos\beta_{2,\mathrm{blade}}=\dot m/(A_{\mathrm{flow}}\rho_{2,\mathrm{blade}}w_{2,\mathrm{blade}})`$.
+For the unchoked rotor, the pressure update drives this angle to `beta_2_blade_reference` at convergence; it need
+not equal that reference during a trial iteration. For the choked rotor, this continuity angle is the calculated
+outlet angle. The absolute velocity and angle are
+
+```math
+v_{2,\mathrm{blade},\theta}=u+w_{2,\mathrm{blade},\theta},\qquad
+v_{2,\mathrm{blade}}=
+\sqrt{w_{2,\mathrm{blade},x}^2+v_{2,\mathrm{blade},\theta}^2},\qquad
+\alpha_{2,\mathrm{blade}}=
+\operatorname{atan2}(v_{2,\mathrm{blade},\theta},w_{2,\mathrm{blade},x}).
+```
+
+The absolute total enthalpy and pressure stored as `h_t2_blade` and `p_t2_blade` are
+
+```math
+h_{t2,\mathrm{blade}}=h_{2,\mathrm{blade}}+\frac{v_{2,\mathrm{blade}}^2}{2},\qquad
+p_{t2,\mathrm{blade}}=p_2\left(\frac{h_{t2,\mathrm{blade}}}{h_{2,\mathrm{blade}}}\right)^{c_p/R}.
+```
+
+##### Station 2 with additional rotor losses
+
+`__calculate_new_state` applies `delta_s_rotor_additional` at the same `p_2` to obtain the mixed-out `T_2`,
+`h_2` and `rho_2`:
+
+```math
+T_2=T_{2,\mathrm{blade}}\exp\left(\frac{\Delta s_{R,\mathrm{additional}}}{c_p}\right),\qquad
+h_2=c_pT_2,\qquad \rho_2=\frac{p_2}{RT_2}.
+```
+
+Rothalpy and continuity again give the relative speed and axial velocity:
+
+```math
+w_2=\sqrt{2c_p(T_{tr1}-T_2)},\qquad
+w_{2,x}=\frac{\dot m}{A_{\mathrm{flow}}\rho_2},\qquad
+|w_{2,\theta}|=\sqrt{w_2^2-w_{2,x}^2}.
+```
+
+The initial sign of `w_2_tangential` is taken from the stored on-design `beta_2`. The loss calculation in the next subsection
+checks that sign against the work loss due to `delta_s_rotor_additional`. For the selected sign,
+the absolute velocity and both angles are
+
+```math
+v_{2,\theta}=u+w_{2,\theta},\qquad
+v_2=\sqrt{w_{2,x}^2+v_{2,\theta}^2},\qquad
+\alpha_2=\operatorname{atan2}(v_{2,\theta},w_{2,x}),\qquad
+\beta_2=\operatorname{atan2}(w_{2,\theta},w_{2,x}).
+```
+
+The mixed-out absolute total enthalpy and pressure, `h_t2` and `p_t2`, are
+
+```math
+h_{t2}=h_2+\frac{v_2^2}{2},\qquad
+p_{t2}=p_2\left(\frac{h_{t2}}{h_2}\right)^{c_p/R}.
+```
+
+`Turbine1D._calculate_inlet_velocity` completes station 0, and
+`Turbine1D.__calculate_blade_rows_outlet_velocities` supplies the reference states, Mach and Reynolds numbers
+needed by the loss model. For example, $`M_{s2}=v_2/\sqrt{\gamma RT_2}`$ and
+$`M_{r2}=w_2/\sqrt{\gamma RT_2}`$; the blade-row Mach numbers use `T_2_blade`, `v_2_blade` and `w_2_blade`.
+
+##### Loss calculation and the next solution estimate
+
+`TraupelLossModel.calculate_entropy_increase(analysis_results, turbine_geometry, blade_row_results)` calculates
+the three new entropy estimates and `Traupel_loss_analysis_results`. The rotor aerodynamic losses use
+`blade_row_results`; the complete stage states are also available for additional losses.
+
+The returned `delta_h_loss_rotor_additional`, denoted by $`L_{\mathrm{additional}}`$, determines the required
+mixed-out relative tangential direction from the work balance:
+
+```math
+w_{2,\theta,\mathrm{required}}=
+w_{2,\mathrm{blade},\theta}+\frac{L_{\mathrm{additional}}}{u}.
+```
+
+If its sign differs from `w_2_tangential`, `__calculate_new_state` reverses `w_2_tangential` and recalculates the
+absolute outlet state and entropy estimates through `TraupelLossModel.calculate_entropy_increase`. Only the sign of
+this required `w_2_tangential` is changed here; its magnitude remains fixed by rothalpy and continuity.
+
+Finally, `__calculate_new_state` returns
+
+```math
+F(\mathbf{x})=
+[p_1^{\mathrm{new}},\;\Delta s_S^{\mathrm{new}},\;\Delta s_R^{\mathrm{new}},\;
+\Delta s_{R,\mathrm{additional}}^{\mathrm{new}}],\qquad
+\mathbf{r}=F(\mathbf{x})-\mathbf{x}.
+```
+
+The numerical solver uses this update to obtain the next solution estimate. The three returned result dictionaries
+describe the current trial flow, while $`F(\mathbf{x})`$ contains the updated pressure and entropy estimates.
+
+#### Solution branches
+
+`analyse_turbine` first solves `CSUR` if the stored on-design `M_s1 > 1`, or `USUR` otherwise.
+After convergence, `__check_solution_branch` accepts the branch if both choking checks agree with its assumptions.
+Otherwise, it changes the stator state first if the stator check fails; if only the rotor check fails, it changes
+the rotor state. For each selected stator branch, the unchoked rotor is solved and checked before the choked rotor.
+Previously tried combinations are never retried. If the selected next branch was already tried, the algorithm
+chooses an untried combination that changes only one blade row, if available, or another remaining combination.
+Each new branch starts from the same original `initial_solution`; solve and check repeat until a branch is accepted,
+a numerical solve fails, or all combinations are exhausted.
+
+Branch codes use `C`/`U` for choked/unchoked and `S`/`R` for stator/rotor: `CSUR` means choked stator and unchoked
+rotor. The checks below use the converged state of that assumed branch.
+Write `branch_tolerance = 1e-5` as $`\varepsilon`$.
+
+For the stator, `__check_solution_branch` finds the subsonic `M_cr_exit_stator` with `toms748`:
+
+```math
+\frac{A_{\mathrm{exit},S}}{A_{\mathrm{throat},S}}=
+\frac{1}{M_{\mathrm{cr},e}}
+\left[\frac{2}{\gamma+1}\left(1+\frac{\gamma-1}{2}M_{\mathrm{cr},e}^2\right)\right]^{
+\frac{\gamma+1}{2(\gamma-1)}},\qquad 0<M_{\mathrm{cr},e}\leq1.
+```
+
+The corresponding ideal `p_cr_exit_stator` and `mdot_ch_stator` are
+
+```math
+p_{\mathrm{cr},e}=p_{t0}
+\left(1+\frac{\gamma-1}{2}M_{\mathrm{cr},e}^2\right)^{-\gamma/(\gamma-1)},\qquad
+\dot m_{\mathrm{ch},S}=A_{\mathrm{throat},S}\frac{p_{t0}}{\sqrt{T_{t0}}}K_\star.
+```
+
+`A_exit_stator` is the physical stator nozzle exit area, distinct from `A_flow`. Station 1 pressure is the imposed
+nozzle backpressure. The stator is classified as choked if either condition below holds:
+
+```math
+p_1\leq p_{\mathrm{cr},e}(1+\varepsilon)
+\quad\text{or}\quad
+\left(\texttt{solution\_branch[0]}=\texttt{U}
+\quad\text{and}\quad
+\dot m>\dot m_{\mathrm{ch},S}(1+\varepsilon)\right).
+```
+
+Otherwise, `stator_choked=False`. The second condition rejects an assumed unchoked stator whose calculated
+massflow exceeds its choked massflow.
+
+For the rotor, `__check_solution_branch` recalculates `T_tr1` and `p_tr1` from the converged station 1 state:
+
+```math
+T_{tr1}=T_1+\frac{w_1^2}{2c_p},\qquad
+p_{tr1}=p_1\left(\frac{T_{tr1}}{T_1}\right)^{c_p/R}.
+```
+
+It then calculates `mdot_ch_rotor` and the `rotor_choked` flag:
+
+```math
+\dot m_{\mathrm{ch},R}=(1-C_R)A_{\mathrm{throat},R}
+\frac{p_{tr1}}{\sqrt{T_{tr1}}}
+\exp\left(-\frac{f_R\Delta s_R}{R}\right)K_\star,\qquad
+\texttt{rotor\_choked}=
+\left(\dot m\geq\dot m_{\mathrm{ch},R}(1-\varepsilon)\right).
+```
+
+These comparisons include incipient choking in the choked classification, allowing numerical uncertainty through
+`branch_tolerance`. `__check_solution_branch` accepts the solution only when `stator_choked` agrees with
+`solution_branch[0]` and `rotor_choked` agrees with `solution_branch[2]`; otherwise it selects the next branch
+using the order described at the start of this subsection.
+
+#### Rotor starting diagnostic
+
+With `starting_limit_check=True`, `__check_turbine_starting` runs after meanline convergence for supersonic
+geometry when `M_r1 > 1`. `__calculate_surface_Mach` reconstructs a vortex flow using the stored
+dimensional surface radii and current relative inlet total conditions and massflow. It estimates
+`M_rotor_upper_surface` and `M_rotor_lower_surface` without calculating a new MOC flow field and neglects any incidence.
+
+`LE_correction_for_starting=None` uses the choice stored in `turbine.LE_correction_for_starting`; `True` or `False`
+overrides it. The passage massflow convention and `M_r1_ref_start` follow that choice before `calculate_starting_limit`
+returns the starting flag and limit. `analysis_results` stores `started_turbine`, `M_r1_max_start`, `M_r1_ref_start`
+and the surface Mach numbers. Starting is diagnostic only: a flagged unstarted point retains its meanline solution;
+no normal shock is applied. Skipped checks leave starting fields as `None`. Failed checks also set
+`starting_analysis_message` without invalidating the converged meanline solution.
+
+#### Sweeps, stored results and plotting
+
+`sweep_over_Tt0_PR_RPM` accepts increasing `t_t0_array`, `PR_array` and `RPM_array`. `PR` is always total-to-static:
+
+```math
+p_{t0}=\mathrm{PR}\,p_{\mathrm{downstream}},\qquad p_2=p_{\mathrm{downstream}}=\mathrm{constant}.
+```
+
+For each `t_t0`, the main sweep starts at the sampled RPM and PR nearest the on-design point. It sweeps PR in both
+directions and moves to new RPM curves at the design PR. `ThreadPoolExecutor` runs these jobs in parallel;
+`get_worker_models` supplies private copies of `turbine`, `gas` and `loss_model` for each thread.
+`no_threads=None` uses the available logical CPUs.
+
+`__predict_initial_solution` interpolates between converged points on either side of the target operating point, or
+uses limited secant extrapolation. With only one usable converged point, it retains that point's entropy estimates and
+`p_1/p_t0` as initial guess. `__repair_initial_solution` adjusts the estimate for energy and continuity compatibility before 
+`analyse_turbine` so that initial solution guess does not result in infeasible velocity triangle.
+Failed numerical steps can be halved up to eight times per target; converged intermediate points supply later
+initial estimates but are not added as extra grid points. Previous results at different `t_t0` can also supply
+initial estimates. A parallel recovery sweep is run after the main sweep to recover unresolved
+regions, repeating until no further requested points converge. It also uses initial solution estimate prediction and repair. 
+
+```text
+Sweep logic diagram:
+ TurbineMap.sweep_over_Tt0_PR_RPM
+   |
+   +--> Validate t_t0_array, PR_array, RPM_array, p_downstream, throat fraction and no_threads
+   |      Invalid sweep settings --> raise ValueError
+   +--> Create T_t0, RPM, PR and operating-point result grids
+   |      p_t0 = PR*p_downstream; p_2 = p_downstream throughout the sweep
+   |      Select sampled anchor RPM and PR nearest to the on-design point
+   +--> Create ThreadPoolExecutor; get_worker_models supplies private model copies once per thread
+   |      get_worker_models --> (turbine, gas, loss_model) for that executing thread
+   |
+   +--> FOR EACH t_t0: complete main sweep and recovery before the next temperature --------+
+   |      Create shared cache of converged (RPM, PR) results                               |
+   |      |                                                                                |
+   |      +--> solve_requested_grid_point(anchor_RPM_index, anchor_PR_index)                |
+   |      |      Solve the anchor point using the operating-point procedure below           |
+   |      |                                                                                |
+   |      +--> submit_sweep_job: schedule four continuation directions in the thread pool   |
+   |      |      +--> sweep_PR_from_anchor(..., -1): decrease PR at anchor RPM               |
+   |      |      +--> sweep_PR_from_anchor(..., +1): increase PR at anchor RPM               |
+   |      |      +--> sweep_RPM_from_anchor(-1): decrease RPM at anchor PR                   |
+   |      |      +--> sweep_RPM_from_anchor(+1): increase RPM at anchor PR                   |
+   |      |             Each new RPM anchor --> submit PR-decreasing and PR-increasing jobs |
+   |      |      Each job calls solve_requested_grid_point for its requested grid points    |
+   |      |      These jobs store results; their return value is None                       |
+   |      |                                                                                |
+   |      +--> OPERATING-POINT PROCEDURE (shared by main sweep and recovery)                 |
+   |      |      solve_requested_grid_point(RPM_index, PR_index)                            |
+   |      |        |                                                                       |
+   |      |        v                                                                       |
+   |      |      solve_target_operating_point((RPM, PR))                                    |
+   |      |        +--> Already in converged cache? Yes --> reuse the result tuple          |
+   |      |        +--> Otherwise select nearby converged sources                           |
+   |      |        |      Prefer the same RPM curve; also use nearby RPM/PR lines           |
+   |      |        |      calculate_grid_step_distance --> normalized squared distance      |
+   |      |        |      Previous-temperature result or on-design result can supply a guess|
+   |      |        +--> try_operating_point(target, source, source_results, ...)             |
+   |      |        |      +--> __predict_initial_solution --> estimated solution vector      |
+   |      |        |      |      Interpolate when points bracket the target                 |
+   |      |        |      |      Otherwise use limited extrapolation or one source          |
+   |      |        |      +--> get_worker_models --> private model objects                  |
+   |      |        |      +--> __repair_initial_solution --> repaired solution vector       |
+   |      |        |      |      Adjust the guess for energy and continuity compatibility   |
+   |      |        |      +--> analyse_turbine --> three result dictionaries                 |
+   |      |        |      |      Escaped numerical error --> create_failed_operating_point_results
+   |      |        |      |      That helper returns the same three-dictionary tuple        |
+   |      |        |      +--> Cache successful solutions; return the result tuple          |
+   |      |        |                                                                       |
+   |      |        +--> Failed target? Try other source predictions and previous-temperature guess
+   |      |        +--> Still numerically unresolved? continue_along_sweep_coordinate       |
+   |      |        |      Halve PR/RPM steps up to eight times for this target               |
+   |      |        |      Converged intermediate --> retry destination from that solution   |
+   |      |        |      Both coordinates differ? Align PR first, then move along RPM      |
+   |      |        |      Return destination result tuple; physical branch failure stops retries
+   |      |        +--> Return converged or failed operating-point result tuple             |
+   |      |        |                                                                       |
+   |      |        v                                                                       |
+   |      |      Store the requested grid cell under the shared lock                        |
+   |      |      Never replace a converged result with a failed result                      |
+   |      |      Intermediate points remain in the cache, outside the requested output grid |
+   |      |      Update main-sweep progress; report_recovered_grid_point updates recovery   |
+   |      |      Return (analysis_results, blade_row_results, Traupel_loss_analysis_results) |
+   |      |                                                                                |
+   |      +--> Wait until all main-sweep jobs, including newly submitted PR jobs, finish     |
+   |      |                                                                                |
+   |      +--> RECOVERY LOOP ---------------------------------------------------------+     |
+   |      |      Record initially unresolved grid points for recovery progress        |     |
+   |      |      Copy cached successes at requested coordinates into the output grid  |     |
+   |      |      Select unresolved points adjacent to converged grid points           |     |
+   |      |      No such points? --> finish recovery                                  |     |
+   |      |      Parallel solve_requested_grid_point calls use the SAME point procedure|     |
+   |      |        Prediction includes interpolation across gaps on the RPM curve     |     |
+   |      |      New grid points recovered? Yes --> advance unresolved boundary ------+     |
+   |      |                                 No  --> finish recovery                         |
+   |      |      report_recovered_grid_point counts each recovered point once; returns None|
+   |      |      Print recovered percentage relative to the initially unresolved set        |
+   |      |                                                                                |
+   |      +--> Keep converged results as sources for the next temperature ------------------+
+   |
+   +--> Store self.sweep_results = [T_t0_grid, RPM_grid, PR_grid, results_grid]
+   |      Grid shape: (number of temperatures, number of RPMs, number of PRs)
+   |      Each results_grid cell: (analysis_results, blade_row_results, Traupel_loss_analysis_results)
+   |      Failed cells retain None calculated values and the operating-point failure flags
+   +--> Print final percentage of requested grid points that converged
+   +--> Return self.sweep_results; plotting is a separate plot_turbine_map call
+```
+
+The returned list is also stored in `self.sweep_results`:
+`[T_t0_grid, RPM_grid, PR_grid, results_grid]`. All four arrays have shape
+`(number_of_temperatures, number_of_RPMs, number_of_PRs)`. Each `results_grid` cell contains
+`(analysis_results, blade_row_results, Traupel_loss_analysis_results)`. Failed points retain `None` calculated
+values and failure flags, allowing the rest of the map to be plotted.
+
+For a coupled `SupersonicTurbine` named `turbine`, reuse its meanline geometry and the existing `gas` and `loss_model`:
+
+```python
+import numpy as np
+from RocketTurbines.TurbineMap import TurbineMap
+
+stage = turbine.turbine_meanline
+design = stage.analysis_results_at_design_point
+turbine_map = TurbineMap()
+analysis_results, blade_row_results, Traupel_loss_analysis_results = turbine_map.analyse_turbine(
+    turbine=stage, gas=gas, loss_model=loss_model, initial_solution=None,
+    p_t0=design["p_t0"], t_t0=design["T_t0"], p_downstream=design["p_2"], RPM=0.9*design["RPM"],
+    starting_limit_check=True, LE_correction_for_starting=None, entropy_fraction_at_rotor_throat=0.)
+
+sweep_results = turbine_map.sweep_over_Tt0_PR_RPM(
+    turbine=stage, gas=gas, loss_model=loss_model, t_t0_array=[900.],
+    PR_array=np.arange(1.5, 20.5, 0.5), RPM_array=np.arange(10e3, 40e3 + 500, 500),
+    p_downstream=design["p_2"], starting_limit_check=True, no_threads=None,
+    LE_correction_for_starting=None, entropy_fraction_at_rotor_throat=0.)
+turbine_map.plot_turbine_map(
+    sweep_results=sweep_results, eta_type="eta_tt", plot_unstarted_regions=True,
+    plot_choked_stator=True, plot_choked_rotor=True, RPM_to_plot=np.arange(10e3, 40e3 + 5e3, 5e3))
+```
+
+`plot_turbine_map` always displays one figure per stored `t_t0` and returns `None`. The main plot shows
+`mdot_corrected`, `P_shaft` and efficiency against total-to-static PR, with separate right axes for power and
+efficiency. These quantities include all three entropy rises:
+
+```math
+P_{\mathrm{shaft}}=\dot m(h_{t0}-h_{t2}),\qquad
+\dot m_{\mathrm{corrected}}=\dot m\frac{\sqrt{T_{t0}/288.15}}{p_{t0}/101325}.
+```
+
+`eta_type` selects `eta_tt`, `eta_ts`, `eta_poly_tt` or `eta_poly_ts`. `RPM_to_plot` selects stored RPM curves;
+omitting it draws all curves. `plot_choked_stator`, `plot_unchoked_stator` and `plot_choked_rotor` enable plotting of
+choking regions in a PR/RPM subplot; `plot_unstarted_regions` enables a separate starting-region subplot.
+Grey cells distinguish failed meanline calculations and failed starting checks. White starting-region cells
+include both started turbines and skipped checks.
 
 ### GA_optimizer: optimization_functions and scouting_functions
 
