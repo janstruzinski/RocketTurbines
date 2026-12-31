@@ -182,6 +182,7 @@ class Turbine1D:
         # Analysis results at the design point
         self.analysis_results_at_design_point = {"gas": None, # IdealGas object
                                                  "mdot_total": None, # Total massflow through the turbine, kg/s
+                                                 "mdot_corrected": None, # Corrected massflow at 288.15 K and 101325 Pa, kg/s
                                                  "RPM": None, # Rotations per minute, rpm
                                                  "omega": None, # Angular velocity, rad/s
                                                  "T_t0": None,  # Total temperature at station 0, K
@@ -220,6 +221,7 @@ class Turbine1D:
                                                  "R_p": None,   # Real pressure reaction of the stage, -
                                                  "p_0_over_p_2": None,  # Static-to-static pressure ratio, -
                                                  "p_t0_over_p_2": None, # Total-to-static pressure ratio, -
+                                                 "p_t0_over_p_t2": None, # Total-to-total pressure ratio, -
                                                  "u": None, # Blade velocity at Euler radius, m/s
                                                  "P_shaft": None,   # Shaft power of the turbine, W
                                                  "p_1": None,   # Static pressure at station 1, Pa
@@ -1004,6 +1006,8 @@ class Turbine1D:
         h_t2 = self.analysis_results_at_design_point["h_t2"]  # J/kg
         h_t0 = self.analysis_results_at_design_point["h_t0"]  # J/kg
         p_t0 = self.analysis_results_at_design_point["p_t0"]  # Pa
+        T_t0 = self.analysis_results_at_design_point["T_t0"]  # K
+        mdot = self.analysis_results_at_design_point["mdot_total"]  # kg/s
         gas = self.analysis_results_at_design_point["gas"] # IdealGas object
         u = self.analysis_results_at_design_point["u"]  # m/s
         delta_h_t = self.analysis_results_at_design_point["delta_h_t"]  # J/kg
@@ -1038,6 +1042,7 @@ class Turbine1D:
         # Calculate total pressures from isentropic deceleration at each station.
         p_t1 = p_1 * (h_t1 / h_1)**(gas.Cp / gas.R)  # Pa
         p_t2 = p_2 * (h_t2 / h_2)**(gas.Cp / gas.R)  # Pa
+        p_t0_over_p_t2 = p_t0 / p_t2  # -
 
         # Calculate theta_1
         theta_1 = theta_2 * rho_2 / rho_1  # -
@@ -1071,11 +1076,16 @@ class Turbine1D:
         delta_h_poly_ts = (h_t0 - h_2) * (1 - delta_s / (gas.Cp * log_h_2_over_h_t0))  # J/kg
         eta_poly_ts = delta_h_t / delta_h_poly_ts  # -
 
+        # Correct massflow to the same reference conditions as TurbineMap.
+        mdot_corrected = mdot * np.sqrt(T_t0 / 288.15) / (p_t0 / 101325.)  # kg/s
+
         # Package thermodynamic properties, v_2 and loading coefficients into analysis_results dictionary.
         # Make it a copy of analysis_results_at_design_point, such that the values there stay constant during
         # iterations.
         analysis_results = self.analysis_results_at_design_point.copy()
         analysis_results.update({"p_t0_over_p_2": p_t0_over_p_2, # -
+                                 "p_t0_over_p_t2": p_t0_over_p_t2,  # -
+                                 "mdot_corrected": mdot_corrected,  # kg/s
                                  "p_1": p_1,  # Pa
                                  "p_t1": p_t1,  # Pa
                                  "T_1": T_1,  # K

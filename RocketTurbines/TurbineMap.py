@@ -92,7 +92,7 @@ class TurbineMap:
         #    |      |        |      Return three updated entropy rises and loss results      |
         #    |      |        +--> Correct mixed-out whirl sign and reevaluate losses if needed|
         #    |      |        +--> Return F(x), analysis_results, blade_row_results,            |
-        #    |      |                   Traupel_loss_analysis_results                        |
+        #    |      |                   loss_model_results                                 |
         #    |      |        |                                                              |
         #    |      |        v                                                              |
         #    |      |      Fixed-point update F(x); residual for fallback solvers = F(x)-x ---+
@@ -136,7 +136,7 @@ class TurbineMap:
         #    |      Set calculated entries in all three result dictionaries to None
         #    |      Retain imposed conditions, converged=False and failure_reason
         #    |
-        #    +--> Return (analysis_results, blade_row_results, Traupel_loss_analysis_results)
+        #    +--> Return (analysis_results, blade_row_results, loss_model_results)
         #           The same tuple structure is returned for converged and handled failed operating points
 
         # Check the imposed conditions before solving: expansion requires p_t0 > p_downstream, and the total
@@ -185,7 +185,7 @@ class TurbineMap:
                                 h_t1=gas.Cp*t_t0, omega=2*np.pi*RPM/60, u=2*np.pi*RPM/60*turbine.R_Euler,
                                 C_rotor=0., entropy_fraction_at_rotor_throat=float(entropy_fraction_at_rotor_throat))
         blade_row_results = dict.fromkeys(turbine.blade_row_results_at_design_point)
-        Traupel_loss_analysis_results = dict.fromkeys(turbine.loss_model_results_at_design_point)
+        loss_model_results = dict.fromkeys(turbine.loss_model_results_at_design_point)
         failure_reason = None
 
         # Create analysis_results copy, which prevents one solution trial or branch from
@@ -216,7 +216,7 @@ class TurbineMap:
                 self.__solve_solution_branch(initial_solution_branch, initial_solution, known_analysis_results, turbine,
                                              gas, loss_model, solution_scales, solution_bounds)
             # Obtain the remaining analysis results
-            _, analysis_results, blade_row_results, Traupel_loss_analysis_results = \
+            _, analysis_results, blade_row_results, loss_model_results = \
                 self.__calculate_new_state(solution, known_analysis_results.copy(), turbine, gas, loss_model,
                                            initial_solution_branch)
 
@@ -235,9 +235,9 @@ class TurbineMap:
             # If assumed solution branch does not pass a check, the function below retries the solution with
             # another branch selected. If any calculation fails to converge or none of the branches is positively
             # checked, a failure flag is produced.
-            solution_branch, analysis_results, blade_row_results, Traupel_loss_analysis_results, failure_reason = \
+            solution_branch, analysis_results, blade_row_results, loss_model_results, failure_reason = \
                 self.__check_solution_branch(initial_solution_branch, analysis_results, blade_row_results,
-                                             Traupel_loss_analysis_results, initial_solution, known_analysis_results,
+                                             loss_model_results, initial_solution, known_analysis_results,
                                              turbine, gas, loss_model, solution_scales, solution_bounds)
             # If failure occurs, raise an error
             if failure_reason is not None:
@@ -247,7 +247,7 @@ class TurbineMap:
             # includes all the losses.
             delta_h_t = analysis_results["h_t0"]-analysis_results["h_t2"]
             # Sum all three entropy rises for the polytropic efficiencies, using the same definitions as Turbine1D.
-            total_entropy_rise = sum(analysis_results[key] for key in
+            delta_s = sum(analysis_results[key] for key in
                                      ("delta_s_stator", "delta_s_rotor", "delta_s_rotor_additional"))
             # Obtain ideal enthalpy drops from isentropic expansion from the inlet total state to actual outlet total
             # and static pressures. These reference enthalpy drops determine total-to-total and total-to-static
@@ -262,9 +262,9 @@ class TurbineMap:
                 psi_tt_ideal=(analysis_results["h_t0"] - h_t2_ideal) / analysis_results["u"]**2,
                 eta_tt=delta_h_t / (analysis_results["h_t0"] - h_t2_ideal),
                 eta_ts=delta_h_t / (analysis_results["h_t0"] - h_2_ideal),
-                eta_poly_tt=log_total_enthalpy_ratio / (log_total_enthalpy_ratio-total_entropy_rise / gas.Cp),
+                eta_poly_tt=log_total_enthalpy_ratio / (log_total_enthalpy_ratio-delta_s / gas.Cp),
                 eta_poly_ts=delta_h_t / ((analysis_results["h_t0"] - analysis_results["h_2"])*(
-                    1 - total_entropy_rise / (gas.Cp * log_total_to_static_enthalpy_ratio))))
+                    1 - delta_s / (gas.Cp * log_total_to_static_enthalpy_ratio))))
 
             # Create a dictionary to hold rotor starting analysis results
             starting_analysis_results = dict(started_turbine=None, M_r1_max_start=None,
@@ -282,8 +282,7 @@ class TurbineMap:
             analysis_results.update(converged=True, failure_reason=None, solution_branch=solution_branch,
                 stator_choked=solution_branch[0] == "C", rotor_choked=solution_branch[2] == "C", C_rotor=C_rotor,
                 mdot_corrected=analysis_results["mdot_total"]*np.sqrt(t_t0/288.15)/(p_t0/101325.),
-                PR_tt=p_t0/analysis_results["p_t2"], PR_ts=p_t0/p_downstream,
-                PR_ss=analysis_results["p_0"]/p_downstream, p_t0_over_p_2=p_t0/p_downstream,
+                p_t0_over_p_t2=p_t0/analysis_results["p_t2"], p_t0_over_p_2=p_t0/p_downstream,
                 p_0_over_p_2=analysis_results["p_0"]/p_downstream)
 
         # It may happen that calculations above will return an error. In case of such failure, stop the calculations
@@ -293,7 +292,7 @@ class TurbineMap:
         except (ValueError, RuntimeError, ArithmeticError):
             failure_reason = failure_reason or "unconverged solution"
 
-        # In case of failure set all values in analysis_results, blade_row_results or Traupel_loss_analysis_results
+        # In case of failure set all values in analysis_results, blade_row_results or loss_model_results
         # to None. The only exception are imposed values - t_t0, p_t0, p_2, RPM and failure flag. To do so, check
         # whether any failure reason was recorded. Clear all calculated values in that case, including
         # values from an earlier attempted solution branch, while retaining the imposed conditions like RPM or
@@ -302,16 +301,16 @@ class TurbineMap:
             # Set all values in analysis results dictionaries to None
             analysis_results = dict.fromkeys({*design_analysis_results, *analysis_results,
                 "solution_branch", "stator_choked", "rotor_choked", "C_rotor", "mdot_corrected",
-                "PR_tt", "PR_ts", "PR_ss", "started_turbine", "M_r1_max_start",
+                "p_t0_over_p_t2", "p_t0_over_p_2", "p_0_over_p_2", "started_turbine", "M_r1_max_start",
                 "M_r1_ref_start", "M_rotor_upper_surface", "M_rotor_lower_surface", "starting_analysis_message"})
             blade_row_results = dict.fromkeys({*turbine.blade_row_results_at_design_point, *blade_row_results})
-            Traupel_loss_analysis_results = \
-                dict.fromkeys({*turbine.loss_model_results_at_design_point, *Traupel_loss_analysis_results})
+            loss_model_results = \
+                dict.fromkeys({*turbine.loss_model_results_at_design_point, *loss_model_results})
             # Store imposed conditions and failure flag.
             analysis_results.update(imposed_analysis_results, converged=False, failure_reason=failure_reason)
 
         # Return everything
-        return analysis_results, blade_row_results, Traupel_loss_analysis_results
+        return analysis_results, blade_row_results, loss_model_results
 
     def __solve_solution_branch(self, solution_branch, initial_solution, known_analysis_results,
                                 turbine: Turbine1D, gas: IdealGas, loss_model: TraupelLossModel,
@@ -423,7 +422,7 @@ class TurbineMap:
         return solution
 
     def __check_solution_branch(self, solution_branch, analysis_results, blade_row_results,
-                                Traupel_loss_analysis_results, initial_solution, known_analysis_results,
+                                loss_model_results, initial_solution, known_analysis_results,
                                 turbine: Turbine1D, gas: IdealGas, loss_model: TraupelLossModel,
                                 solution_scales, solution_bounds):
         """Check converged solution branch. If its assumptions are not validated, solve untried branches until one
@@ -434,7 +433,7 @@ class TurbineMap:
          unchoked, C means choked, S means stator and R means rotor.
         :param dict analysis_results: Converged turbine flow results for the current solution_branch.
         :param dict blade_row_results: Rotor blade-row results without additional rotor losses for the same branch.
-        :param dict Traupel_loss_analysis_results: Traupel loss results for the same branch.
+        :param dict loss_model_results: Traupel loss results for the same branch.
         :param numpy.ndarray initial_solution: Original starting estimates of p_1 (Pa), delta_s_stator, delta_s_rotor and
          delta_s_rotor_additional (J/(kg K)). Every untried branch starts from this array.
         :param dict known_analysis_results: Known boundary conditions, C_rotor and rotor throat entropy fraction passed
@@ -524,7 +523,7 @@ class TurbineMap:
                 if not remaining_solution_branches:
                     failure_reason = "no physically feasible solution found for all combinations"
                     return (solution_branch, analysis_results, blade_row_results,
-                            Traupel_loss_analysis_results, failure_reason)
+                            loss_model_results, failure_reason)
                 # If there are sitll solution branches remaining, compare each untried branch with the currently solved
                 # solution_branch. Keep candidates that change the choking state of exactly one blade row. Index 0
                 # stores the stator state, and index 2 stores the rotor state. Each != comparison returns True if that
@@ -555,13 +554,13 @@ class TurbineMap:
                 self.__solve_solution_branch(solution_branch, initial_solution, known_analysis_results, turbine, gas,
                                              loss_model, solution_scales, solution_bounds)
             # Get remaining results
-            _, analysis_results, blade_row_results, Traupel_loss_analysis_results = \
+            _, analysis_results, blade_row_results, loss_model_results = \
                 self.__calculate_new_state(solution, known_analysis_results.copy(), turbine, gas, loss_model,
                                            solution_branch)
             # Continue the check-solve loop
 
         # If the loop is stoped, return the accepted branch and its own result dictionaries. Failure reason is None.
-        return solution_branch, analysis_results, blade_row_results, Traupel_loss_analysis_results, None
+        return solution_branch, analysis_results, blade_row_results, loss_model_results, None
 
     def __calculate_new_state(self, initial_solution, analysis_results, turbine: Turbine1D, gas: IdealGas,
                               loss_model: TraupelLossModel, solution_branch):
@@ -585,8 +584,8 @@ class TurbineMap:
         :raises ValueError: If the trial entropy rises and pressures leave an infeasible temperature or velocity triangle.
         """
 
-        # First unpack initial_solution and analysis_results
-        p_1_initial, delta_s_stator_initial, delta_s_rotor_initial, delta_s_rotor_additional =\
+        # Unpack the input solution estimate; *_output variables hold the next solver estimate.
+        p_1, delta_s_stator, delta_s_rotor, delta_s_rotor_additional =\
             initial_solution[0], initial_solution[1], initial_solution[2], initial_solution[3]
 
         # Retrieve the imposed conditions and fixed outlet angles. Use the admitted annulus area for continuity;
@@ -601,11 +600,11 @@ class TurbineMap:
             (gas.gamma + 1) / (2 * (gas.gamma - 1)))
 
         # Now calculate state at station 1
-        # Apply the assumed stator entropy rise between its inlet total state and p_1_initial. Conservation of
+        # Apply the assumed stator entropy rise between its inlet total state and p_1. Conservation of
         # total enthalpy then determines v_1.
-        T_1 = T_t0 * np.exp((gas.R * np.log(p_1_initial / p_t0) + delta_s_stator_initial) / gas.Cp)
+        T_1 = T_t0 * np.exp((gas.R * np.log(p_1 / p_t0) + delta_s_stator) / gas.Cp)
         h_1 = gas.Cp * T_1
-        rho_1 = gas.calculate_density(p_1_initial, T_1)
+        rho_1 = gas.calculate_density(p_1, T_1)
         v_1_squared = 2 * (h_t0 - h_1)
         # Reject a trial state without positive available stator outlet kinetic energy, as in Turbine1D.
         if not np.isfinite(v_1_squared) or v_1_squared <= 0:
@@ -640,31 +639,31 @@ class TurbineMap:
         beta_1 = np.atan2(w_1_tangential, v_1_axial)
         T_tr1 = T_1 + w_1**2 / (2 * gas.Cp)
 
-        # Calculate p_1 if the solution branch with unchoked rotor is assumed
+        # Calculate p_1_output if the solution branch with unchoked rotor is assumed
         # At the fixed beta_2_blade_reference, continuity gives w_2_blade = w_2_blade_over_T_2_blade*T_2_blade.
         # Substitute this into conservation of rothalpy at constant radius and solve the quadratic equation for
         # outlet temperature. Evaluate its positive root (while avoiding large subtraction error), then use the
-        # nonisentropic expansion equation to calculate the new p_1.
+        # nonisentropic expansion equation to calculate p_1_output.
         if solution_branch[2] == "U":
             w_2_blade_over_T_2_blade = mdot * gas.R / (A_flow * p_2 * np.cos(beta_2_blade_reference))
             T_2_blade_required = 2 * T_tr1 / (1 + np.sqrt(
                 1 + 2 * w_2_blade_over_T_2_blade**2 * T_tr1 / gas.Cp))
-            p_1 = p_2 * (T_1 / T_2_blade_required)**(gas.Cp / gas.R) * np.exp(delta_s_rotor_initial / gas.R)
+            p_1_output = p_2 * (T_1 / T_2_blade_required)**(gas.Cp / gas.R) * np.exp(delta_s_rotor / gas.R)
 
-        # Calculate p_1 if the solution branch with choked rotor is assumed
+        # Calculate p_1_output if the solution branch with choked rotor is assumed
         # Invert the choked massflow relation for relative inlet total pressure. Then obtain inlet static pressure, with
         # the assumption that only entropy_fraction_at_rotor_throat fraction of aerodynamic rotor entropy is generated
         # up to the throat; additional rotor losses are applied downstream of the blade row.
         else:
             p_tr1 = (mdot * np.sqrt(T_tr1) / ((1 - analysis_results["C_rotor"]) * turbine.A_throat_rotor
                 * critical_massflow_parameter)
-                * np.exp(analysis_results["entropy_fraction_at_rotor_throat"] * delta_s_rotor_initial / gas.R))
-            p_1 = p_tr1 * (T_1 / T_tr1)**(gas.Cp / gas.R)
+                * np.exp(analysis_results["entropy_fraction_at_rotor_throat"] * delta_s_rotor / gas.R))
+            p_1_output = p_tr1 * (T_1 / T_tr1)**(gas.Cp / gas.R)
 
         # Calculate remaining results to update the rotor blade_row_results
-        # Use p_1_initial to reconstruct the current blade-row outlet at p_2 with aerodynamic entropy alone.
-        # The updated p_1 above is used only in the returned solution vector.
-        T_2_blade = T_1 * np.exp((gas.R * np.log(p_2 / p_1_initial) + delta_s_rotor_initial) / gas.Cp)
+        # Use p_1 to reconstruct the current blade-row outlet at p_2 with aerodynamic entropy alone.
+        # The updated p_1_output above is used only in the returned solution vector.
+        T_2_blade = T_1 * np.exp((gas.R * np.log(p_2 / p_1) + delta_s_rotor) / gas.Cp)
 
         # Calculate mixed out state at station 2 that includes additional rotor losses. Constant-radius rothalpy fixes
         # the mixed-out relative speed, and continuity fixes its axial component, as in the Turbine1D stage calculation.
@@ -673,45 +672,45 @@ class TurbineMap:
         h_2 = gas.Cp * T_2
         rho_2 = gas.calculate_density(p_2, T_2)
         w_2_squared = 2 * gas.Cp * (T_tr1 - T_2)
-        w_2_axial = mdot / (A_flow * rho_2)
-        w_2_tangential_squared = w_2_squared - w_2_axial**2
+        v_ax = mdot / (A_flow * rho_2)
+        w_2_tangential_squared = w_2_squared - v_ax**2
         # Reject an infeasible mixed-out velocity triangle while allowing for some roundoff error at zero relative
         # tangential velocity.
-        roundoff_tolerance = 10 * np.finfo(float).eps * max(abs(w_2_squared), w_2_axial**2)
+        roundoff_tolerance = 10 * np.finfo(float).eps * max(abs(w_2_squared), v_ax**2)
         if not np.isfinite(w_2_tangential_squared) or w_2_tangential_squared < -roundoff_tolerance:
             raise ValueError("Mixed-out continuity requires an axial velocity greater than the relative outlet speed.")
         # Use the stored mixed-out tangential velocity direction for the loss model evaluation. Calculate remaining
         # velocities and angles.
         w_2_tangential = np.copysign(np.sqrt(max(0., w_2_tangential_squared)), design_analysis_results["beta_2"])
-        w_2 = np.hypot(w_2_axial, w_2_tangential)
+        w_2 = np.hypot(v_ax, w_2_tangential)
         v_2_tangential = u + w_2_tangential
-        v_2 = np.hypot(w_2_axial, v_2_tangential)
-        alpha_2 = np.atan2(v_2_tangential, w_2_axial)
-        beta_2 = np.atan2(w_2_tangential, w_2_axial)
+        v_2 = np.hypot(v_ax, v_2_tangential)
+        alpha_2 = np.atan2(v_2_tangential, v_ax)
+        beta_2 = np.atan2(w_2_tangential, v_ax)
         h_t2 = h_2 + v_2**2 / 2
 
         # Calculate any other remaining variables and update analysis_results
-        # Store the initial entropies with their corresponding flow state, rather than the updated entropies returned
-        # by the loss model. Conservation of rothalpy also makes h_t0-h_t2 equal to u times the change in absolute
-        # tangential velocity.
+        # Store the input entropies with their corresponding flow state. The updated entropies returned by the loss
+        # model belong to the next solver estimate. Conservation of rothalpy also makes h_t0-h_t2 equal to u times
+        # the change in absolute tangential velocity.
         delta_h_t = h_t0 - h_t2
-        total_entropy_rise = delta_s_stator_initial + delta_s_rotor_initial + delta_s_rotor_additional
-        h_1_ideal = h_1 * np.exp(-delta_s_stator_initial / gas.Cp)
-        h_2_ideal = h_2 * np.exp(-total_entropy_rise / gas.Cp)
-        h_t2_ideal = h_t2 * np.exp(-total_entropy_rise / gas.Cp)
+        delta_s = delta_s_stator + delta_s_rotor + delta_s_rotor_additional
+        h_1_ideal = h_1 * np.exp(-delta_s_stator / gas.Cp)
+        h_2_ideal = h_2 * np.exp(-delta_s / gas.Cp)
+        h_t2_ideal = h_t2 * np.exp(-delta_s / gas.Cp)
         # Express incidence in Traupel's convention: actual angle minus design angle is
         # (pi/2-beta_1)-(pi/2-beta_1_design).
         incidence = design_analysis_results["beta_1"] - beta_1
         analysis_results.update(gas=gas, loss_model=loss_model, mdot_total=mdot, h_t0=h_t0, h_t1=h_t0,
-            p_1=p_1_initial, T_1=T_1, h_1=h_1, rho_1=rho_1,
-            p_t1=p_t0 * np.exp(-delta_s_stator_initial / gas.R),
+            p_1=p_1, T_1=T_1, h_1=h_1, rho_1=rho_1,
+            p_t1=p_t0 * np.exp(-delta_s_stator / gas.R),
             v_1=v_1, w_1=w_1, theta_1=v_1_axial / u,
             T_2=T_2, h_2=h_2, rho_2=rho_2, h_t2=h_t2,
             p_t2=p_2 * (h_t2 / h_2)**(gas.Cp / gas.R),
-            v_2=v_2, w_2=w_2, theta_2=w_2_axial/u, delta_h_t=delta_h_t,
+            v_2=v_2, w_2=w_2, theta_2=v_ax/u, delta_h_t=delta_h_t,
             psi_tt=delta_h_t / u**2, psi_tt_ideal=(h_t0 - h_t2_ideal) / u**2,
             R_h_tt=(h_1 - h_2) / delta_h_t, R_h_tt_ideal=(h_1_ideal - h_2_ideal) / (h_t0 - h_t2_ideal),
-            delta_s_stator=delta_s_stator_initial, delta_s_rotor=delta_s_rotor_initial,
+            delta_s_stator=delta_s_stator, delta_s_rotor=delta_s_rotor,
             delta_s_rotor_additional=delta_s_rotor_additional,
             alpha_1=alpha_1, beta_1=beta_1, alpha_2=alpha_2, beta_2=beta_2,
             alpha_1_deg=np.degrees(alpha_1), beta_1_deg=np.degrees(beta_1),
@@ -726,27 +725,27 @@ class TurbineMap:
         # the trial station 1 and p_2, without additional rotor losses, and supplies the rotor blade row inputs to
         # Traupel loss model.
         blade_row_results = turbine._Turbine1D__calculate_blade_row_flow_state(analysis_results)
-        analysis_results.update(zeta_stator_Denton=T_2*delta_s_stator_initial/(h_t0-h_1),
-            zeta_rotor_Denton=2*T_2*(delta_s_rotor_initial+delta_s_rotor_additional)/analysis_results["w_2"]**2)
+        analysis_results.update(zeta_stator_Denton=T_2*delta_s_stator/(h_t0-h_1),
+            zeta_rotor_Denton=2*T_2*(delta_s_rotor+delta_s_rotor_additional)/analysis_results["w_2"]**2)
 
         # Create turbine_geometry dictionary by reading the stored geometry
         turbine_geometry = vars(turbine).copy()
 
         # Pass all dictionaries to Traupel loss model and obtain results from it
-        delta_s_stator, delta_s_rotor, delta_s_rotor_additional, Traupel_loss_analysis_results = \
+        delta_s_stator_output, delta_s_rotor_output, delta_s_rotor_additional_output, loss_model_results = \
             loss_model.calculate_entropy_increase(analysis_results, turbine_geometry, blade_row_results)
 
         # The mixed-out relative tangential velocity sign does not affect the enthalpy loss calculated by the Traupel
         # loss model, but it affects entropy increases calculated from them. Consequently, delta_h_loss_rotor_additional
-        # obtained in Traupel_loss_analysis_results will be used to select the mixed-out relative tangential velocity
-        # sign using the work balance. At constant radius, h_t2-h_t2_blade = u*(w_2_tangential-w_2_blade_tangential).
+        # obtained in loss_model_results will be used to select the mixed-out relative tangential velocity
+        # sign using the work balance. At constant radius, h_t2-h_t2_blade = u*(w_2_tangential-w_2_tangential_blade).
         # Keeping the blade outlet angle sign could exclude the positive (mixed out flow) tangnetial
         # velocity solutions. w_2_tangential with correct sign will be then used to update the velocities and angles
         # and call calculate_entropy_increase again, which should return correct entropy increases. Other results from
         # Traupel loss model remain the same.
-        w_2_blade_tangential = blade_row_results["w_2_blade"] * np.sin(blade_row_results["beta_2_blade"])
-        w_2_tangential_required = (w_2_blade_tangential
-            + Traupel_loss_analysis_results["delta_h_loss_rotor_additional"] / u)
+        w_2_tangential_blade = blade_row_results["w_2_blade"] * np.sin(blade_row_results["beta_2_blade"])
+        w_2_tangential_required = (w_2_tangential_blade
+            + loss_model_results["delta_h_loss_rotor_additional"] / u)
         # Check whether the work balance requires the opposite relative tangential direction. np.signbit returns
         # True for a negative sign, so unequal results mean w_2_tangential_required and w_2_tangential have
         # opposite signs. Require w_2_tangential_squared > 0 because reversing zero velocity has no effect.
@@ -754,15 +753,15 @@ class TurbineMap:
         # absolute outlet state, work coefficients and entropy rises to use that direction.
         if np.signbit(w_2_tangential_required) != np.signbit(w_2_tangential) and w_2_tangential_squared > 0:
             # Reverse only the mixed-out whirl sign; temperature, density, axial velocity and relative speed stay
-            # fixed by the initial entropy and rothalpy. Update the absolute outlet state and its work coefficients.
+            # fixed by the input entropy and rothalpy. Update the absolute outlet state and its work coefficients.
             w_2_tangential = -w_2_tangential
             v_2_tangential = u + w_2_tangential
-            v_2 = np.hypot(w_2_axial, v_2_tangential)
-            alpha_2 = np.atan2(v_2_tangential, w_2_axial)
-            beta_2 = np.atan2(w_2_tangential, w_2_axial)
+            v_2 = np.hypot(v_ax, v_2_tangential)
+            alpha_2 = np.atan2(v_2_tangential, v_ax)
+            beta_2 = np.atan2(w_2_tangential, v_ax)
             h_t2 = h_2 + v_2**2 / 2
             delta_h_t = h_t0 - h_t2
-            h_t2_ideal = h_t2 * np.exp(-total_entropy_rise / gas.Cp)
+            h_t2_ideal = h_t2 * np.exp(-delta_s / gas.Cp)
             analysis_results.update(v_2=v_2, h_t2=h_t2, p_t2=p_2 * (h_t2 / h_2)**(gas.Cp / gas.R),
                 alpha_2=alpha_2, beta_2=beta_2, alpha_2_deg=np.degrees(alpha_2), beta_2_deg=np.degrees(beta_2),
                 delta_h_t=delta_h_t, psi_tt=delta_h_t / u**2, psi_tt_ideal=(h_t0 - h_t2_ideal) / u**2,
@@ -770,14 +769,14 @@ class TurbineMap:
             analysis_results = turbine._Turbine1D__calculate_blade_rows_outlet_velocities(analysis_results)
             # Recalculate the entropy update with the selected absolute outlet kinetic energy. The aerodynamic
             # blade-row state and the additional work loss remain the same, but their conversion to entropy changes.
-            delta_s_stator, delta_s_rotor, delta_s_rotor_additional, Traupel_loss_analysis_results = \
+            delta_s_stator_output, delta_s_rotor_output, delta_s_rotor_additional_output, loss_model_results = \
                 loss_model.calculate_entropy_increase(analysis_results, turbine_geometry, blade_row_results)
 
         # Assemble obtained solution
-        solution = [p_1, delta_s_stator, delta_s_rotor, delta_s_rotor_additional]
+        solution = [p_1_output, delta_s_stator_output, delta_s_rotor_output, delta_s_rotor_additional_output]
 
         # Return solution and all dictionaries with results
-        return solution, analysis_results, blade_row_results, Traupel_loss_analysis_results
+        return solution, analysis_results, blade_row_results, loss_model_results
 
     def __check_turbine_starting(self, turbine: Turbine1D, gas: IdealGas, analysis_results,
                                  LE_correction_for_starting=None):
@@ -950,7 +949,7 @@ class TurbineMap:
         :param float entropy_fraction_at_rotor_throat: Fraction of aerodynamic rotor entropy at its throat, [0, 1].
         :return: Stored sweep results: [T_t0_grid, RPM_grid, PR_grid, results_grid]. Each grid has shape
          (number of temperatures, number of speeds, number of pressure ratios). Each results_grid cell contains
-          (analysis_results, blade_row_results, Traupel_loss_analysis_results), including None values for failed
+          (analysis_results, blade_row_results, loss_model_results), including None values for failed
            points.
         :rtype: list[numpy.ndarray]
         :raises ValueError: If input arrays, downstream pressure, thread count or throat entropy fraction are invalid.
@@ -1045,7 +1044,7 @@ class TurbineMap:
         #    |      |      Never replace a converged result with a failed result                      |
         #    |      |      Intermediate points remain in the cache, outside the requested output grid |
         #    |      |      Update main-sweep progress; report_recovered_grid_point updates recovery   |
-        #    |      |      Return (analysis_results, blade_row_results, Traupel_loss_analysis_results) |
+        #    |      |      Return (analysis_results, blade_row_results, loss_model_results)          |
         #    |      |                                                                                |
         #    |      +--> Wait until all main-sweep jobs, including newly submitted PR jobs, finish     |
         #    |      |                                                                                |
@@ -1065,7 +1064,7 @@ class TurbineMap:
         #    |
         #    +--> Store self.sweep_results = [T_t0_grid, RPM_grid, PR_grid, results_grid]
         #    |      Grid shape: (number of temperatures, number of RPMs, number of PRs)
-        #    |      Each results_grid cell: (analysis_results, blade_row_results, Traupel_loss_analysis_results)
+        #    |      Each results_grid cell: (analysis_results, blade_row_results, loss_model_results)
         #    |      Failed cells retain None calculated values and the operating-point failure flags
         #    +--> Print final percentage of requested grid points that converged
         #    +--> Return self.sweep_results; plotting is a separate plot_turbine_map call
@@ -1714,9 +1713,9 @@ class TurbineMap:
                 v_1_tangential = np.copysign(np.sqrt(max(0.0, v_1_squared - v_1_axial**2)), alpha_1)
                 T_tr1 = T_1 + (v_1_axial**2 + (v_1_tangential - u) ** 2) / (2 * gas.Cp)
 
-                # Bound total rotor entropy by w_2_axial <= w_2, using rothalpy and mixed-out continuity at p_2. Leave
+                # Bound total rotor entropy by v_ax <= w_2, using rothalpy and mixed-out continuity at p_2. Leave
                 # an inward margin in the repaired guess so finite differences do not start on the boundary. Mixed-out
-                # continuity gives w_2_axial = rotor_axial_velocity_per_temperature*T_2.
+                # continuity gives v_ax = rotor_axial_velocity_per_temperature*T_2.
                 rotor_axial_velocity_per_temperature = trial_massflow * gas.R / (admitted_annulus_area * p_downstream)
                 T_2_max = 2 * T_tr1 / (1 + np.sqrt(1 + 2 * rotor_axial_velocity_per_temperature**2 * T_tr1 / gas.Cp))
                 T_2_ideal = T_1 * (p_downstream / p_1) ** (gas.R / gas.Cp)

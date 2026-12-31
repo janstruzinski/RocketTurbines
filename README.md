@@ -1607,8 +1607,8 @@ The solution vector contains inter-row pressure and three entropy rises:
 ```
 
 These entropy components are `delta_s_stator`, `delta_s_rotor` and `delta_s_rotor_additional`.
-`__calculate_new_state` implements $`F`$: it reconstructs the flow for the trial vector, updates `p_1` by matching
-stator and rotor, and calls `TraupelLossModel.calculate_entropy_increase` to get the three updated entropy estimates.
+`__calculate_new_state` implements $`F`$: it reconstructs the flow for the trial vector, calculates `p_1_output` by
+matching stator and rotor, and calls `TraupelLossModel.calculate_entropy_increase` to get the three updated entropy estimates.
 Pressure and entropy are solved simultaneously; `TraupelLossModel` therefore receives trial flow states during
 iterations. `initial_solution` contains initial solution guess, or can be `None` to use the stored on-design results.
 
@@ -1652,7 +1652,7 @@ Off-design analysis logic diagram:
    |      |        |      Return three updated entropy rises and loss results      |
    |      |        +--> Correct mixed-out whirl sign and reevaluate losses if needed|
    |      |        +--> Return F(x), analysis_results, blade_row_results,            |
-   |      |                   Traupel_loss_analysis_results                        |
+   |      |                   loss_model_results                                 |
    |      |        |                                                              |
    |      |        v                                                              |
    |      |      Fixed-point update F(x); residual for fallback solvers = F(x)-x ---+
@@ -1696,7 +1696,7 @@ Off-design analysis logic diagram:
    |      Set calculated entries in all three result dictionaries to None
    |      Retain imposed conditions, converged=False and failure_reason
    |
-   +--> Return (analysis_results, blade_row_results, Traupel_loss_analysis_results)
+   +--> Return (analysis_results, blade_row_results, loss_model_results)
           The same tuple structure is returned for converged and handled failed operating points
 ```
 
@@ -1710,10 +1710,10 @@ solve.
 #### Off-design meanline flow calculation
 
 `__calculate_new_state` evaluates one trial `initial_solution` for a fixed `solution_branch`. In the equations below,
-$`p_1`$ is the trial `p_1_initial`, and $`\Delta s_S`$, $`\Delta s_R`$ and $`\Delta s_{R,\mathrm{additional}}`$ are
-the trial `delta_s_stator_initial`, `delta_s_rotor_initial` and `delta_s_rotor_additional`. The updated pressure is
-written $`p_1^{\mathrm{new}}`$; it is returned for the next numerical iteration and does not replace `p_1_initial`
-when calculating the current trial flow.
+$`p_1`$ is the trial `p_1`, and $`\Delta s_S`$, $`\Delta s_R`$ and $`\Delta s_{R,\mathrm{additional}}`$ are
+the trial `delta_s_stator`, `delta_s_rotor` and `delta_s_rotor_additional`. The updated pressure `p_1_output` is
+written $`p_1^{\mathrm{new}}`$; it is returned for the next numerical iteration. The current trial flow uses the
+unsuffixed input variables, and `h_t2` remains the total enthalpy calculated for that trial flow.
 
 The fixed admitted annulus area `A_flow`, blade speed `u` and `critical_massflow_parameter`, denoted by $`K_\star`$,
 are
@@ -1829,7 +1829,7 @@ otherwise. Applying this correction to `A_throat_rotor` is an engineering approx
 
 ##### Station 2 without additional rotor losses
 
-For either rotor branch, the current trial `p_1_initial` and aerodynamic entropy rise determine `T_2_blade` at
+For either rotor branch, the current trial `p_1` and aerodynamic entropy rise determine `T_2_blade` at
 `p_2_blade = p_2`. `Turbine1D.__calculate_blade_row_flow_state` completes `blade_row_results` using these relations:
 
 ```math
@@ -1885,7 +1885,7 @@ T_2=T_{2,\mathrm{blade}}\exp\left(\frac{\Delta s_{R,\mathrm{additional}}}{c_p}\r
 h_2=c_pT_2,\qquad \rho_2=\frac{p_2}{RT_2}.
 ```
 
-Rothalpy and continuity again give the relative speed and axial velocity:
+Rothalpy and continuity again give the relative speed `w_2` and axial velocity `v_ax`:
 
 ```math
 w_2=\sqrt{2c_p(T_{tr1}-T_2)},\qquad
@@ -1919,8 +1919,9 @@ $`M_{r2}=w_2/\sqrt{\gamma RT_2}`$; the blade-row Mach numbers use `T_2_blade`, `
 ##### Loss calculation and the next solution estimate
 
 `TraupelLossModel.calculate_entropy_increase(analysis_results, turbine_geometry, blade_row_results)` calculates
-the three new entropy estimates and `Traupel_loss_analysis_results`. The rotor aerodynamic losses use
-`blade_row_results`; the complete stage states are also available for additional losses.
+`delta_s_stator_output`, `delta_s_rotor_output`, `delta_s_rotor_additional_output` and `loss_model_results`.
+The rotor aerodynamic losses use `blade_row_results`; the complete stage states are also available for
+additional losses.
 
 The returned `delta_h_loss_rotor_additional`, denoted by $`L_{\mathrm{additional}}`$, determines the required
 mixed-out relative tangential direction from the work balance:
@@ -1943,6 +1944,7 @@ F(\mathbf{x})=
 \mathbf{r}=F(\mathbf{x})-\mathbf{x}.
 ```
 
+In code, $`F(\mathbf{x})`$ is `[p_1_output, delta_s_stator_output, delta_s_rotor_output, delta_s_rotor_additional_output]`.
 The numerical solver uses this update to obtain the next solution estimate. The three returned result dictionaries
 describe the current trial flow, while $`F(\mathbf{x})`$ contains the updated pressure and entropy estimates.
 
@@ -2112,7 +2114,7 @@ Sweep logic diagram:
    |      |      Never replace a converged result with a failed result                      |
    |      |      Intermediate points remain in the cache, outside the requested output grid |
    |      |      Update main-sweep progress; report_recovered_grid_point updates recovery   |
-   |      |      Return (analysis_results, blade_row_results, Traupel_loss_analysis_results) |
+   |      |      Return (analysis_results, blade_row_results, loss_model_results)          |
    |      |                                                                                |
    |      +--> Wait until all main-sweep jobs, including newly submitted PR jobs, finish     |
    |      |                                                                                |
@@ -2132,7 +2134,7 @@ Sweep logic diagram:
    |
    +--> Store self.sweep_results = [T_t0_grid, RPM_grid, PR_grid, results_grid]
    |      Grid shape: (number of temperatures, number of RPMs, number of PRs)
-   |      Each results_grid cell: (analysis_results, blade_row_results, Traupel_loss_analysis_results)
+   |      Each results_grid cell: (analysis_results, blade_row_results, loss_model_results)
    |      Failed cells retain None calculated values and the operating-point failure flags
    +--> Print final percentage of requested grid points that converged
    +--> Return self.sweep_results; plotting is a separate plot_turbine_map call
@@ -2141,7 +2143,7 @@ Sweep logic diagram:
 The returned list is also stored in `self.sweep_results`:
 `[T_t0_grid, RPM_grid, PR_grid, results_grid]`. All four arrays have shape
 `(number_of_temperatures, number_of_RPMs, number_of_PRs)`. Each `results_grid` cell contains
-`(analysis_results, blade_row_results, Traupel_loss_analysis_results)`. Failed points retain `None` calculated
+`(analysis_results, blade_row_results, loss_model_results)`. Failed points retain `None` calculated
 values and failure flags, allowing the rest of the map to be plotted.
 
 For a coupled `SupersonicTurbine` named `turbine`, reuse its meanline geometry and the existing `gas` and `loss_model`:
@@ -2153,7 +2155,7 @@ from RocketTurbines.TurbineMap import TurbineMap
 stage = turbine.turbine_meanline
 design = stage.analysis_results_at_design_point
 turbine_map = TurbineMap()
-analysis_results, blade_row_results, Traupel_loss_analysis_results = turbine_map.analyse_turbine(
+analysis_results, blade_row_results, loss_model_results = turbine_map.analyse_turbine(
     turbine=stage, gas=gas, loss_model=loss_model, initial_solution=None,
     p_t0=design["p_t0"], t_t0=design["T_t0"], p_downstream=design["p_2"], RPM=0.9*design["RPM"],
     starting_limit_check=True, LE_correction_for_starting=None, entropy_fraction_at_rotor_throat=0.)
