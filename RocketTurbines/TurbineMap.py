@@ -36,12 +36,15 @@ class TurbineMap:
 
     def analyse_turbine(self, turbine: Turbine1D, gas: IdealGas, loss_model: TraupelLossModel, initial_solution, p_t0,
                         t_t0, p_downstream, RPM, starting_limit_check, LE_correction_for_starting=None,
-                        entropy_fraction_at_rotor_throat=0):
+                        entropy_fraction_at_rotor_throat=0, turbine_type=None):
         """A method to analyse turbine at off-design operation point. It solves for inter-row pressure and the three
          entropy rises for given total inlet conditions, RPM and static downstream pressure. The method selects the
-         correct solution branch taking choking into account. Stator choking calculations assume an isentropic throat.
+         correct solution branch where throat geometry is available. Omitted throat areas retain the on-design choking
+         assumptions for each blade row.
 
-        :param Turbine1D turbine: Turbine1D object with fixed geometry, throat areas and stored on-design sizing results.
+        :param Turbine1D turbine: Turbine1D object with fixed geometry and angle attributes. Throat areas may be
+         omitted as described under turbine_type; design results are optional with an explicit turbine_type and
+          initial_solution.
         :param IdealGas gas: IdealGas object with a model of the working gas.
         :param TraupelLossModel loss_model: Loss model used by __calculate_new_state.
         :param array_like initial_solution: Estimates of p_1 (Pa), delta_s_stator, delta_s_rotor and
@@ -55,10 +58,15 @@ class TurbineMap:
          starting check. Default None uses the same choice as stored in passed Turbine1D object.
         :param float entropy_fraction_at_rotor_throat: Fraction of aerodynamic rotor entropy at its throat, [0, 1].
          By default, zero, which means choking check is done for inviscid case.
+        :param str or None turbine_type: "subsonic" or "supersonic_impulse" is used when design M_s1 is unavailable.
+         Available design M_s1 takes precedence and turbine_type is ignored in that case. Subsonic turbines may
+          omit both throat areas and skip solution branch checks; supersonic impulse turbines may omit only the rotor
+           throat and retain solution branch checks for stator.
         :return: Analysis, blade-row and Traupel loss result dictionaries. Failed points retain only imposed
          T_t0, p_t0, p_2, RPM and the converged/failure_reason flags; other entries are None.
         :rtype: tuple[dict, dict, dict]
-        :raises ValueError: If boundary conditions, rotor throat entropy fraction or initial solution are invalid.
+        :raises ValueError: If boundary conditions, turbine type, throat configuration, throat entropy fraction
+         or initial solution are invalid.
         """
 
         # Off-design analysis logic diagram:
@@ -70,8 +78,8 @@ class TurbineMap:
         #    |      x = [p_1, delta_s_stator, delta_s_rotor, delta_s_rotor_additional]
         #    |      Prepare solution scales, bounds and result dictionaries
         #    |
-        #    +--> Select initial_solution_branch from the stored on-design M_s1
-        #    |      M_s1 > 1 --> CSUR; otherwise --> USUR
+        #    +--> Select initial_solution_branch from the stored on-design M_s1, or turbine_type if unavailable
+        #    |      Supersonic impulse --> CSUR; subsonic --> USUR
         #    |      C/U = choked/unchoked; S/R = stator/rotor
         #    |
         #    +--> __solve_solution_branch(initial_solution_branch, initial_solution, ...)
@@ -105,10 +113,11 @@ class TurbineMap:
         #    |      +--> Return converged solution vector x
         #    |
         #    +--> __calculate_new_state(solution, ...) --> flow, blade-row and loss result dictionaries
-        #    +--> Set C_rotor: calculate_starting_flow_reduction for supersonic geometry; otherwise zero
+        #    +--> Set C_rotor: supersonic rotor throat present --> calculate_starting_flow_reduction; otherwise zero
         #    |
         #    +--> __check_solution_branch ----------------------------------------------------+
-        #    |      Check choking assumptions on the converged state                         |
+        #    |      Skip checks for subsonic geometry with both throats omitted              |
+        #    |      Otherwise check the stator and, when its throat is supplied, the rotor    |
         #    |        +--> Stator: critical back pressure and choked massflow                 |
         #    |        +--> Rotor: choked massflow with C_rotor and throat entropy fraction    |
         #    |      Assumptions satisfied?                                                   |
@@ -152,6 +161,41 @@ class TurbineMap:
 
         # Retrieve on-design point analysis results
         design_analysis_results = turbine.analysis_results_at_design_point
+        design_M_s1 = design_analysis_results["M_s1"]
+        # Use the stored on-design M_s1 whenever it is available, ignoring any supplied turbine_type.
+        if design_M_s1 is not None:
+            supersonic_turbine = float(design_M_s1) > 1
+        # Use the explicit turbine_type only when design_M_s1 is unavailable.
+        elif isinstance(turbine_type, str) and turbine_type in ("subsonic", "supersonic_impulse"):
+            supersonic_turbine = turbine_type == "supersonic_impulse"
+        # Require turbine_type when the design results cannot determine whether the turbine is supersonic.
+        elif turbine_type is None:
+            raise ValueError("turbine_type is required when the design M_s1 is unavailable.")
+        # Reject unsupported turbine_type values only when the design results cannot supply the type.
+        else:
+            raise ValueError('turbine_type must be None, "subsonic" or "supersonic_impulse".')
+
+        # Skip choking checks only for a subsonic turbine with both throat areas set to None.
+        check_solution_branches = not (not supersonic_turbine and turbine.A_throat_stator is None
+                                       and turbine.A_throat_rotor is None)
+        # Validate the areas needed by __check_solution_branch when choking checks are enabled.
+        if check_solution_branches:
+            # For a subsonic turbine, require A_throat_stator and A_throat_rotor to be supplied together.
+            if not supersonic_turbine and (turbine.A_throat_stator is None or turbine.A_throat_rotor is None):
+                raise ValueError("Subsonic turbines require both throat areas, or both must be None.")
+            # Part below is executed if turbine is subsonic and has both throat areas or if turbine is supersonic and
+            # has stator throat area
+            # Always include the stator throat and nozzle exit areas in required_areas for choking checks.
+            required_areas = ["A_throat_stator", "A_exit_stator"]
+            # Include A_throat_rotor in required_areas when its value is supplied.
+            if turbine.A_throat_rotor is not None:
+                required_areas.append("A_throat_rotor")
+            # Read each area named in required_areas from turbine and check its value.
+            for name in required_areas:
+                area = getattr(turbine, name)
+                # Reject missing, nonfinite or nonpositive areas before calculating choking conditions.
+                if area is None or not np.isfinite(area) or area <= 0:
+                    raise ValueError(f"{name} must be finite and positive for choking checks.")
 
         # Use the stored on-design sizing results if no initial solution was supplied. Otherwise keep the
         # supplied estimates. Copy them so neither a solver nor a branch change modifies the caller's array.
@@ -202,11 +246,7 @@ class TurbineMap:
         # check will be performed, another solution will be obtained and so on until all flow state combinations are
         # exhausted or one of them does not converge.
 
-        # Determine if turbine object is supersonic impulse or subsonic turbine and choose correct initial solution
-        # branch. Use M_s1 from the stored on-design analysis results for this. M_s1 > 1 means supersonic impulse
-        # turbine and calculations start with CSUR solution branch. Otherwise the turbine is subsonic and calculations
-        # start with USUR solution branch.
-        supersonic_turbine = float(design_analysis_results["M_s1"]) > 1
+        # Start with the on-design choking assumptions selected by the explicit or inferred turbine type.
         initial_solution_branch = "CSUR" if supersonic_turbine else "USUR"
 
         # Try to obtain the solution
@@ -223,8 +263,8 @@ class TurbineMap:
             # Obtain rotor throat area correction factor. For subsonic turbine, it is zero.
             C_rotor = 0.
             # For supersonic turbine, it can be obtained from SupersonicTurbineBlading library based on gamma and
-            # radius ratio of rotor blade upper and lower surfaces. Ordinary geometry keeps C_rotor=0.
-            if supersonic_turbine:
+            # radius ratio of rotor blade upper and lower surfaces. An omitted rotor throat keeps C_rotor=0.
+            if supersonic_turbine and turbine.A_throat_rotor is not None:
                 rotor_surface_radius_ratio = turbine.rotor_R_ratio
                 C_rotor = calculate_starting_flow_reduction(rotor_surface_radius_ratio, gas.gamma)
             # Pass this correction to analysis_results. It will be used for all checks of solution branches from now on.
@@ -235,10 +275,12 @@ class TurbineMap:
             # If assumed solution branch does not pass a check, the function below retries the solution with
             # another branch selected. If any calculation fails to converge or none of the branches is positively
             # checked, a failure flag is produced.
-            solution_branch, analysis_results, blade_row_results, loss_model_results, failure_reason = \
-                self.__check_solution_branch(initial_solution_branch, analysis_results, blade_row_results,
-                                             loss_model_results, initial_solution, known_analysis_results,
-                                             turbine, gas, loss_model, solution_scales, solution_bounds)
+            solution_branch = initial_solution_branch
+            if check_solution_branches:
+                solution_branch, analysis_results, blade_row_results, loss_model_results, failure_reason = \
+                    self.__check_solution_branch(initial_solution_branch, analysis_results, blade_row_results,
+                                                 loss_model_results, initial_solution, known_analysis_results,
+                                                 turbine, gas, loss_model, solution_scales, solution_bounds)
             # If failure occurs, raise an error
             if failure_reason is not None:
                 raise RuntimeError(failure_reason)
@@ -473,6 +515,9 @@ class TurbineMap:
 
         # Create a set with tried solution branches
         tried_solution_branches = set()
+        # Without a rotor throat, retain the unchoked rotor assumption for either stator state.
+        available_solution_branches = (("USUR", "CSUR") if turbine.A_throat_rotor is None
+                                       else ("USUR", "CSUR", "CSCR", "USCR"))
 
         # Start a check-solve loop, which checks each converged branch before solving another one. If solution branch
         # is validated, the loop break is performed.
@@ -491,13 +536,16 @@ class TurbineMap:
             # Calculate choked rotor massflow from its relative inlet total state. This calculation can take into
             # account entropy rise up to the throat through entropy_fraction_at_rotor_throat. If it is zero, it is
             # equal to the assumption of isentropic flow.
-            T_tr1 = analysis_results["T_1"] + analysis_results["w_1"]**2 / (2 * gas.Cp)
-            p_tr1 = analysis_results["p_1"] * (T_tr1 / analysis_results["T_1"])**(gas.Cp / gas.R)
-            mdot_ch_rotor = ((1 - C_rotor) * turbine.A_throat_rotor * p_tr1 / np.sqrt(T_tr1)
-                * np.exp(-entropy_fraction_at_rotor_throat * analysis_results["delta_s_rotor"] / gas.R)
-                * critical_massflow_parameter)
-            # Choose a choked rotor if its massflow reaches the choked capacity within tolerance.
-            rotor_choked = analysis_results["mdot_total"] >= mdot_ch_rotor * (1 - branch_tolerance)
+            rotor_choked = False
+            # If rotor throat area is available, run a check on it.
+            if turbine.A_throat_rotor is not None:
+                T_tr1 = analysis_results["T_1"] + analysis_results["w_1"]**2 / (2 * gas.Cp)
+                p_tr1 = analysis_results["p_1"] * (T_tr1 / analysis_results["T_1"])**(gas.Cp / gas.R)
+                mdot_ch_rotor = ((1 - C_rotor) * turbine.A_throat_rotor * p_tr1 / np.sqrt(T_tr1)
+                    * np.exp(-entropy_fraction_at_rotor_throat * analysis_results["delta_s_rotor"] / gas.R)
+                    * critical_massflow_parameter)
+                # Choose a choked rotor if its massflow reaches the choked capacity within tolerance.
+                rotor_choked = analysis_results["mdot_total"] >= mdot_ch_rotor * (1 - branch_tolerance)
 
             # Change the solution branch for the stator first if stator or both blade rows assumptions are violated.
             if stator_choked != (solution_branch[0] == "C"):
@@ -515,9 +563,9 @@ class TurbineMap:
             if next_solution_branch in tried_solution_branches:
                 # Collect every branch code that is absent from tried_solution_branches, keeping the tuple order.
                 # Each code in remaining_solution_branches still needs its own numerical solve and branch check.
-                remaining_solution_branches = [branch for branch in ("USUR", "CSUR", "CSCR", "USCR")
+                remaining_solution_branches = [branch for branch in available_solution_branches
                                                if branch not in tried_solution_branches]
-                # Stop if all four combinations have been tried and none has passed its branch checks. In such case,
+                # Stop if all available combinations have been tried and none has passed its branch checks. In such case,
                 # remaining_solution_branches is an empty list and is False. __check_solution_branch is then exited and
                 # all anaysis results are returned together with a failure reason.
                 if not remaining_solution_branches:
@@ -574,7 +622,7 @@ class TurbineMap:
          delta_s_rotor_additional (J/(kg K)).
         :param dict analysis_results: Known inlet total conditions, outlet static pressure, rotor speed,
          C_rotor and entropy_fraction_at_rotor_throat for this trial.
-        :param Turbine1D turbine: Turbine object with fixed geometry and stored on-design sizing results.
+        :param Turbine1D turbine: Turbine object with fixed geometry and angle attributes.
         :param IdealGas gas: IdealGas object with a model of the working gas.
         :param TraupelLossModel loss_model: Loss model used to calculate the three updated entropy rises.
         :param str solution_branch: Fixed branch code: USUR, CSUR, CSCR or USCR.
@@ -594,8 +642,8 @@ class TurbineMap:
         h_t0, u = gas.Cp * T_t0, analysis_results["u"]
         A_flow = turbine.admission_fraction * np.pi * (turbine.R_tip**2 - turbine.R_hub**2)
         design_analysis_results = turbine.analysis_results_at_design_point
-        alpha_1_reference = design_analysis_results["alpha_1"]
-        beta_2_blade_reference = turbine.blade_row_results_at_design_point["beta_2_blade"]
+        alpha_1_reference = turbine.alpha_1_metal
+        beta_2_blade_reference = turbine.beta_2_metal
         critical_massflow_parameter = np.sqrt(gas.gamma / gas.R) * (2 / (gas.gamma + 1))**(
             (gas.gamma + 1) / (2 * (gas.gamma - 1)))
 
@@ -679,9 +727,11 @@ class TurbineMap:
         roundoff_tolerance = 10 * np.finfo(float).eps * max(abs(w_2_squared), v_ax**2)
         if not np.isfinite(w_2_tangential_squared) or w_2_tangential_squared < -roundoff_tolerance:
             raise ValueError("Mixed-out continuity requires an axial velocity greater than the relative outlet speed.")
-        # Use the stored mixed-out tangential velocity direction for the loss model evaluation. Calculate remaining
-        # velocities and angles.
-        w_2_tangential = np.copysign(np.sqrt(max(0., w_2_tangential_squared)), design_analysis_results["beta_2"])
+        # Use the stored mixed-out direction, or the metal outlet angle if no design flow angle is available.
+        beta_2_reference = design_analysis_results["beta_2"]
+        if beta_2_reference is None:
+            beta_2_reference = turbine.beta_2_metal
+        w_2_tangential = np.copysign(np.sqrt(max(0., w_2_tangential_squared)), beta_2_reference)
         w_2 = np.hypot(v_ax, w_2_tangential)
         v_2_tangential = u + w_2_tangential
         v_2 = np.hypot(v_ax, v_2_tangential)
@@ -698,9 +748,8 @@ class TurbineMap:
         h_1_ideal = h_1 * np.exp(-delta_s_stator / gas.Cp)
         h_2_ideal = h_2 * np.exp(-delta_s / gas.Cp)
         h_t2_ideal = h_t2 * np.exp(-delta_s / gas.Cp)
-        # Express incidence in Traupel's convention: actual angle minus design angle is
-        # (pi/2-beta_1)-(pi/2-beta_1_design).
-        incidence = design_analysis_results["beta_1"] - beta_1
+        # Express incidence in Traupel's convention relative to the zero-incidence inlet flow angle.
+        incidence = turbine.beta_1_zero_incidence - beta_1
         analysis_results.update(gas=gas, loss_model=loss_model, mdot_total=mdot, h_t0=h_t0, h_t1=h_t0,
             p_1=p_1, T_1=T_1, h_1=h_1, rho_1=rho_1,
             p_t1=p_t0 * np.exp(-delta_s_stator / gas.R),
@@ -717,9 +766,11 @@ class TurbineMap:
             alpha_2_deg=np.degrees(alpha_2), beta_2_deg=np.degrees(beta_2),
             incidence=incidence, incidence_deg=np.degrees(incidence))
 
-        # Reuse Turbine1D's station 0 calculation and reference properties at design point.
+        # Reuse Turbine1D's station 0 calculation
         analysis_results = turbine._calculate_inlet_velocity(analysis_results)
-        analysis_results["psi_ss_ideal_design"] = design_analysis_results["psi_ss_ideal_design"]
+        # Retain its current work coefficient if no on-design point reference exists.
+        if design_analysis_results["psi_ss_ideal_design"] is not None:
+            analysis_results["psi_ss_ideal_design"] = design_analysis_results["psi_ss_ideal_design"]
         analysis_results = turbine._Turbine1D__calculate_blade_rows_outlet_velocities(analysis_results)
         # Complete the aerodynamic blade-row results with the same reconstruction as used by Turbine1D. This uses
         # the trial station 1 and p_2, without additional rotor losses, and supplies the rotor blade row inputs to
@@ -804,6 +855,9 @@ class TurbineMap:
         
         # Try to perform starting analysis
         try:
+            if turbine.R_upper_surface is None or turbine.R_lower_surface is None:
+                raise ValueError("Rotor surface radii are required for starting diagnostics. Switch off"
+                                 " starting_limit_check")
             # Calculate rotor inlet total conditions in the relative frame. These are an input to the reduced
             # vortex estimate of the upper- and lower-surface Mach numbers.
             T_tr1 = analysis_results["T_1"] + analysis_results["w_1"]**2 / (2 * gas.Cp)
@@ -928,13 +982,15 @@ class TurbineMap:
         return M_rotor_upper_surface, M_rotor_lower_surface
 
     def sweep_over_Tt0_PR_RPM(self, turbine: Turbine1D, gas: IdealGas, loss_model: TraupelLossModel,
-                              t_t0_array, PR_array, RPM_array, p_downstream, starting_limit_check,
-                              LE_correction_for_starting=None, no_threads=None, entropy_fraction_at_rotor_throat=0):
+                              t_t0_array, PR_array, RPM_array, p_downstream, starting_limit_check, anchor_Tt0_PR_RPM=None,
+                              LE_correction_for_starting=None, no_threads=None, entropy_fraction_at_rotor_throat=0,
+                              turbine_type=None, initial_solution_at_anchor_point=None):
         """A method to sweep over given ranges of inlet total temperature, PR and RPM to obtain off-design point
          analysis results at each combination of these variables. PR is always total-to-static: downstream static
           pressure is fixed and inlet total pressure is PR*p_downstream.
 
-        :param Turbine1D turbine: Turbine object with fixed geometry and stored on-design sizing results.
+        :param Turbine1D turbine: Turbine object with fixed geometry and angle attributes. Design results may be
+         omitted with an explicit turbine_type, anchor_Tt0_PR_RPM and initial_solution_at_anchor_point.
         :param IdealGas gas: IdealGas object with a model of the working gas.
         :param TraupelLossModel loss_model: Loss model used by analyse_turbine.
         :param array_like t_t0_array: Increasing inlet total temperatures, K. A scalar selects one temperature.
@@ -942,28 +998,49 @@ class TurbineMap:
         :param array_like RPM_array: Increasing positive rotor speeds, 1/min.
         :param float p_downstream: Fixed downstream static pressure, Pa.
         :param bool starting_limit_check: Boolean whether starting diagnostics are calculated after convergence.
+        :param array_like or None anchor_Tt0_PR_RPM: (T_t0, total-to-static PR, RPM) operating point, solved first.
+         Ignored when the stored on-design conditions and solution estimates are available; that design point is
+          always used to find anchor point in the grid and need not lie on the requested grid. Otherwise
+           anchor_Tt0_PR_RPM is required, together with initial_solution_at_anchor_point, and must lie on the grid.
+            Default None.
         :param bool or None LE_correction_for_starting: LE correction choice, or None to use the stored choice in
          Turbine1D.
         :param int or None no_threads: Maximum number of threads. None uses the available logical CPUs. Each worker
          uses private copies of turbine, gas and loss_model; the supplied objects are not modified.
         :param float entropy_fraction_at_rotor_throat: Fraction of aerodynamic rotor entropy at its throat, [0, 1].
+        :param str or None turbine_type: "subsonic" or "supersonic_impulse" when design M_s1 is unavailable.
+         Available design M_s1 takes precedence and turbine_type is ignored in that case.
+         The same type is used for initial-guess repair and every operating-point analysis.
+        :param array_like or None initial_solution_at_anchor_point: Initial guess of p_1 and three entropy rises
+         at the anchor_Tt0_PR_RPM. Ignored when the on-design point is available. In this case stored on-design point
+         entropy estimates and p_1 are always used, scaling p_1 by the anchor point to design point inlet total pressure ratio
+          (since p_downstream for anchor point may differ from that on-design point). Otherwise required together with
+           anchor_Tt0_PR_RPM. Default None.
         :return: Stored sweep results: [T_t0_grid, RPM_grid, PR_grid, results_grid]. Each grid has shape
          (number of temperatures, number of speeds, number of pressure ratios). Each results_grid cell contains
           (analysis_results, blade_row_results, loss_model_results), including None values for failed
            points.
         :rtype: list[numpy.ndarray]
-        :raises ValueError: If input arrays, downstream pressure, thread count or throat entropy fraction are invalid.
+        :raises ValueError: If input arrays, downstream pressure, thread count, turbine type, throat configuration,
+         throat entropy fraction, anchor or initial solution are invalid or required seed data are missing.
+        :raises RuntimeError: If the required anchor operating point does not converge.
         """
 
         # The process of sweeping over the operating points is as follows. For the first t_t0, the process starts at PR
-        # and RPM closest to design point. After solving for this point, two threads start then sweeping along PR for
+        # and RPM closest to design point if it is available (this point is called anchor point). The solution at
+        # on-desing operating point is then used as initial solution for this anchor point, with p_1 being scalled
+        # proportionally by the total inlet pressure. In such case, anchor_Tt0_PR_RPM and
+        # initial_solution_at_anchor_point inputs are ignored. If design results are unavailable, both inputs are
+        # required. turbine_type is also required if design M_s1 is unavailable.
+        # After solving for this first anchor point, two threads start then sweeping along PR for
         # that RPM curve and solving these operating points - one thread increases PR and another decreases PR. Two
         # more threads start working up and down RPM values for that initial PR value. Once, these anchor points on new
         # RPM curves are solved, two new threads start working up and down PR values like for initial RPM curve. For
-        # the initial operating point, on-design point values are used as initial solution. Then, for the next
-        # operating points, solution for the closest PR values at the same RPM is used as initial solution. If there is
-        # no such converged solution, solution for closest PR value at the closest RPM is used instead as initial
-        # solution. To help convergence, if the solution for the next operating point fails, the PR or RPM step is
+        # the initial grid point, the on design point analysis results (if available) or initial_solution_at_anchor_point
+        # provide an initial solution Then, for the next operating points, solution for the closest PR values at the
+        # same RPM is used as initial solution. If there isno such converged solution,
+        # solution for closest PR value at the closest RPM is used instead as initial solution.
+        # To help convergence, if the solution for the next operating point fails, the PR or RPM step is
         # halved up to 8 times. The next operating point is then reached with smaller steps, through intermediate
         # solutions, which can be used as initial values for the next points. These intermediate points are not stored
         # in the sweep results. After sweep results are obtained for the first t_t0, algorithm repeats the whole
@@ -990,7 +1067,11 @@ class TurbineMap:
         #    |      Invalid sweep settings --> raise ValueError
         #    +--> Create T_t0, RPM, PR and operating-point result grids
         #    |      p_t0 = PR*p_downstream; p_2 = p_downstream throughout the sweep
-        #    |      Select sampled anchor RPM and PR nearest to the on-design point
+        #    |      Design point available --> use its coordinates and estimates; ignore both anchor inputs
+        #    |      Otherwise --> require on-grid anchor_Tt0_PR_RPM and initial_solution_at_anchor_point
+        #    |      Start the requested grid at the sampled RPM and PR nearest to the anchor
+        #    +--> Solve the exact anchor using design estimates when available, or the required supplied guess
+        #    |      Failure --> raise RuntimeError; convergence --> retain anchor as an initial-guess source
         #    +--> Create ThreadPoolExecutor; get_worker_models supplies private model copies once per thread
         #    |      get_worker_models --> (turbine, gas, loss_model) for that executing thread
         #    |
@@ -998,7 +1079,7 @@ class TurbineMap:
         #    |      Create shared cache of converged (RPM, PR) results                               |
         #    |      |                                                                                |
         #    |      +--> solve_requested_grid_point(anchor_RPM_index, anchor_PR_index)                |
-        #    |      |      Solve the anchor point using the operating-point procedure below           |
+        #    |      |      Solve the nearest grid point, or reuse the exact anchor if it matches      |
         #    |      |                                                                                |
         #    |      +--> submit_sweep_job: schedule four continuation directions in the thread pool   |
         #    |      |      +--> sweep_PR_from_anchor(..., -1): decrease PR at anchor RPM               |
@@ -1018,7 +1099,7 @@ class TurbineMap:
         #    |      |        +--> Otherwise select nearby converged sources                           |
         #    |      |        |      Prefer the same RPM curve; also use nearby RPM/PR lines           |
         #    |      |        |      calculate_grid_step_distance --> normalized squared distance      |
-        #    |      |        |      Previous-temperature result or on-design result can supply a guess|
+        #    |      |        |      Previous-temperature result or exact anchor can supply a guess    |
         #    |      |        +--> try_operating_point(target, source, source_results, ...)             |
         #    |      |        |      +--> __predict_initial_solution --> estimated solution vector      |
         #    |      |        |      |      Interpolate when points bracket the target                 |
@@ -1081,6 +1162,50 @@ class TurbineMap:
                 or np.any(sample_values <= 0) or np.any(np.diff(sample_values) <= 0)):
                 raise ValueError(f"{sample_array_name} must contain increasing, finite, positive values.")
 
+        # Retrieve the stored design conditions and solution estimates before selecting the anchor.
+        design_analysis_results = turbine.analysis_results_at_design_point
+        design_conditions = [design_analysis_results[key] for key in ("T_t0", "p_t0", "p_2", "RPM")]
+        solution_keys = ("p_1", "delta_s_stator", "delta_s_rotor", "delta_s_rotor_additional")
+        design_initial_estimates = [design_analysis_results[key] for key in solution_keys]
+        # The design point is available only when all required conditions and solution estimates are not None.
+        design_point_available = all(design_value is not None
+                                     for design_value in design_conditions + design_initial_estimates)
+        # Always select the available on-design point to find an anchor point, ignoring the supplied anchor and initial solution.
+        if design_point_available:
+            anchor_operating_point = np.array([design_conditions[0], design_conditions[1] / design_conditions[2],
+                                               design_conditions[3]], dtype=float)
+        # Without a complete design point, require the user to supply both the anchor and its initial solution.
+        else:
+            # Require anchor coordinates when the stored design results cannot provide the anchor and its guess.
+            if anchor_Tt0_PR_RPM is None:
+                raise ValueError("anchor_Tt0_PR_RPM must be provided when the on-design operating point is unavailable.")
+            # Require the corresponding initial solution instead of using incomplete design estimates.
+            if initial_solution_at_anchor_point is None:
+                raise ValueError("initial_solution_at_anchor_point must be provided when the on-design operating point"
+                                 " is unavailable.")
+            anchor_operating_point = np.array(anchor_Tt0_PR_RPM, dtype=float, copy=True)
+        # Check that the selected anchor describes finite, positive conditions and a pressure ratio above one.
+        if (anchor_operating_point.shape != (3,) or not np.all(np.isfinite(anchor_operating_point))
+                or np.any(anchor_operating_point <= 0) or anchor_operating_point[1] <= 1):
+            raise ValueError("anchor_Tt0_PR_RPM must contain a finite, positive T_t0, PR greater than one and"
+                             " finite, positive RPM.")
+        anchor_grid_indices = []
+        # Locate a required user-supplied anchor exactly; an available design point can find an anchor on the grid that
+        # omits it.
+        for coordinate, sample_values, sample_array_name in zip(
+                anchor_operating_point, (inlet_total_temperatures, PR_values, RPM_values),
+                ("t_t0_array", "PR_array", "RPM_array")):
+            matching_indices = np.flatnonzero(sample_values == coordinate)
+            # Require grid membership only for a user-supplied anchor when no complete design point is available.
+            if not matching_indices.size and not design_point_available:
+                raise ValueError(f"anchor_Tt0_PR_RPM must be on the requested grid: {coordinate} is absent from"
+                                 f" {sample_array_name}.")
+            # Use the nearest sampled coordinate when the selected on-design anchor lies between or outside samples.
+            anchor_grid_indices.append(int(matching_indices[0]) if matching_indices.size
+                                       else int(np.argmin(abs(sample_values - coordinate))))
+        anchor_Tt0, anchor_PR, anchor_RPM = map(float, anchor_operating_point)
+        anchor_PR_index, anchor_RPM_index = anchor_grid_indices[1:]
+
         # Require expansion, positive downstream pressure and a rotor throat entropy fraction between zero and one.
         if (np.any(PR_values <= 1) or not np.isfinite(p_downstream) or p_downstream <= 0
             or not np.isfinite(entropy_fraction_at_rotor_throat) or not 0 <= entropy_fraction_at_rotor_throat <= 1):
@@ -1097,14 +1222,25 @@ class TurbineMap:
             inlet_total_temperatures, RPM_values, PR_values, indexing="ij")
         operating_point_results_grid = np.empty(inlet_total_temperature_grid.shape, dtype=object)
         operating_point_results_grid.fill(None)
-        design_analysis_results = turbine.analysis_results_at_design_point
-        design_initial_results = (design_analysis_results,
-            turbine.blade_row_results_at_design_point, turbine.loss_model_results_at_design_point)
-        design_operating_point = (float(design_analysis_results["RPM"]),
-            float(design_analysis_results["p_t0"] / design_analysis_results["p_2"]))
-        # Anchor point is the point with the same PR and RPM as the design values
-        anchor_RPM_index = int(np.argmin(abs(RPM_values - design_analysis_results["RPM"])))
-        anchor_PR_index = int(np.argmin(abs(PR_values - design_analysis_results["p_t0"] / design_analysis_results["p_2"])))
+        anchor_p_t0 = anchor_PR * p_downstream
+        initial_operating_point = (anchor_RPM, anchor_PR)
+        # Always use the available design estimates for the anchor derived from on-design analysis results,
+        # ignoring the supplied initial guess.
+        if design_point_available:
+            initial_estimates = np.array(design_initial_estimates, dtype=float)
+            design_p_t0 = design_analysis_results["p_t0"]
+            # Preserve the design p_1/p_t0 ratio if the sweep uses a different downstream pressure.
+            initial_estimates[0] *= anchor_p_t0 / design_p_t0
+        # Copy the required user-supplied guess when the stored design point is unavailable.
+        else:
+            initial_estimates = np.array(initial_solution_at_anchor_point, dtype=float, copy=True)
+        # Validate all four estimates before attempting the anchor solve.
+        if (initial_estimates.shape != (4,) or not np.all(np.isfinite(initial_estimates))
+                or np.any(initial_estimates[1:] < 0)
+                or initial_estimates[0] < 1e-12 * anchor_p_t0
+                or initial_estimates[0] > anchor_p_t0):
+            raise ValueError("initial_solution_at_anchor_point must contain a bounded, finite p_1 and three finite,"
+                             " nonnegative entropy rises.")
         RPM_grid_step = np.min(np.diff(RPM_values)) if RPM_values.size > 1 else max(RPM_values[0], 1.0)
         PR_grid_step = np.min(np.diff(PR_values)) if PR_values.size > 1 else max(PR_values[0], 1.0)
         thread_local_model_storage = local()
@@ -1125,6 +1261,18 @@ class TurbineMap:
                 thread_local_model_storage.models = deepcopy((turbine, gas, loss_model))
             return thread_local_model_storage.models
 
+        # Establish the anchor before any other grid point is solved.
+        anchor_turbine, anchor_gas, anchor_loss_model = get_worker_models()
+        initial_results = self.analyse_turbine(
+            turbine=anchor_turbine, gas=anchor_gas, loss_model=anchor_loss_model,
+            initial_solution=initial_estimates, p_t0=anchor_p_t0, t_t0=anchor_Tt0,
+            p_downstream=p_downstream, RPM=anchor_RPM, starting_limit_check=starting_limit_check,
+            LE_correction_for_starting=LE_correction_for_starting,
+            entropy_fraction_at_rotor_throat=entropy_fraction_at_rotor_throat, turbine_type=turbine_type)
+        # Stop the sweep if its anchor did not converge, since no converged starting solution is available.
+        if not initial_results[0].get("converged"):
+            raise RuntimeError(f"Anchor operating point did not converge: {initial_results[0]['failure_reason']}")
+
         # Define a function that will measure distance in grid steps so pressure ratio and RPM have comparable weights
         # for cross-curve guesses.
         def calculate_grid_step_distance(first_operating_point, second_operating_point):
@@ -1138,7 +1286,8 @@ class TurbineMap:
                 # Keep converged points and continuation intermediates at this temperature available to all workers. A
                 # failed point never replaces a converged one in this pool or in operating_point_results_grid. Cache
                 # keys are (RPM, PR); each result tuple contains analysis, blade-row and loss dictionaries.
-                converged_results_by_operating_point = {}
+                converged_results_by_operating_point = (
+                    {initial_operating_point: initial_results} if t_t0 == anchor_Tt0 else {})
                 pending_sweep_jobs = set()
 
                 # Recovery tracking stays empty during the main sweep and is initialized from its unresolved points.
@@ -1232,9 +1381,9 @@ class TurbineMap:
                     # Also retain a converged result at the same RPM and PR from the previous inlet temperature.
                     if previous_temperature_point_results is not None and previous_temperature_point_results[0].get("converged"):
                         initial_guess_sources.append((target_operating_point, previous_temperature_point_results))
-                    # Use the stored on-design results when no converged off-design source is available.
+                    # Use the converged anchor when no other converged source is available.
                     if not initial_guess_sources:
-                        initial_guess_sources.append((design_operating_point, design_initial_results))
+                        initial_guess_sources.append((initial_operating_point, initial_results))
                     results_by_initial_guess = {}
                     number_of_step_halvings = 0
 
@@ -1263,7 +1412,8 @@ class TurbineMap:
                         worker_turbine, worker_gas, worker_loss_model = get_worker_models()
                         initial_solution_estimate = self.__repair_initial_solution(
                             initial_solution_estimate, worker_turbine, worker_gas, worker_loss_model,
-                            operating_point[1] * p_downstream, float(t_t0), p_downstream, operating_point[0])
+                            operating_point[1] * p_downstream, float(t_t0), p_downstream, operating_point[0],
+                            turbine_type=turbine_type)
                         repaired_guess_cache_key = (operating_point, tuple(initial_solution_estimate))
                         # Reuse an attempt when repair produces a solution vector that has already been tried at this
                         # point.
@@ -1277,7 +1427,8 @@ class TurbineMap:
                             operating_point_results = self.analyse_turbine(
                                 worker_turbine, worker_gas, worker_loss_model, initial_solution_estimate,
                                 operating_point[1] * p_downstream, float(t_t0), p_downstream, operating_point[0],
-                                starting_limit_check, LE_correction_for_starting, entropy_fraction_at_rotor_throat)
+                                starting_limit_check, LE_correction_for_starting, entropy_fraction_at_rotor_throat,
+                                turbine_type=turbine_type)
                         # Retain a failed result if numerical or arithmetic errors escape the operating-point analysis.
                         except (ValueError, RuntimeError, ArithmeticError):
                             operating_point_results = create_failed_operating_point_results(operating_point)
@@ -1402,7 +1553,7 @@ class TurbineMap:
                         report_recovered_grid_point((RPM_index, PR_index))
                     return operating_point_results
 
-                # Define a function that will sweep away from the anchor PR. After a failure,
+                # Define a function that will sweep away from the sampled PR nearest to the anchor point. After a failure,
                 # solve_target_operating_point selects its next guess from the closest available converged points,
                 # including other RPM curves and continuation intermediates.
                 def sweep_PR_from_anchor(RPM_index, sweep_direction):
@@ -1419,8 +1570,8 @@ class TurbineMap:
                     with sweep_state_lock:
                         pending_sweep_jobs.add(sweep_job)
 
-                # Define a function that will move to new RPM curves at the anchor PR and launch both PR directions as
-                # each anchor is found.
+                # Define a function that will move to new RPM curves at the sampled PR nearest to the anchor point and
+                # launch both PR directions as each grid anchor is found.
                 def sweep_RPM_from_anchor(sweep_direction):
                     sweep_stop_index = RPM_values.size if sweep_direction > 0 else -1
                     # Visit the remaining RPM indices on this side of the anchor RPM.
@@ -1630,7 +1781,7 @@ class TurbineMap:
         return predicted_solution
 
     def __repair_initial_solution(self, initial_solution, turbine: Turbine1D, gas: IdealGas,
-                                  loss_model: TraupelLossModel, p_t0, t_t0, p_downstream, RPM):
+                                  loss_model: TraupelLossModel, p_t0, t_t0, p_downstream, RPM, turbine_type=None):
         """Make an initial pressure/entropy estimate feasible for the turbine's initial solution branch.
          Energy and continuity bound stator temperature and mixed-out rotor temperature. When necessary, reduce
           guessed entropy rises inside those bounds or try nearby pressures, then check the complete trial state.
@@ -1644,13 +1795,17 @@ class TurbineMap:
         :param float t_t0: Target inlet total temperature, K.
         :param float p_downstream: Target downstream static pressure, Pa.
         :param float RPM: Target rotor speed, 1/min.
+        :param str or None turbine_type: Fallback turbine type when design M_s1 is unavailable.
         :return: Feasible initial estimate, or the original estimate if repair is unsuccessful.
         :rtype: numpy.ndarray
         """
 
         # Check the same initial branch as analyse_turbine: the rotor starts unchoked for either turbine type.
         initial_solution_estimate = np.array(initial_solution, dtype=float, copy=True)
-        initial_stator_choked = turbine.analysis_results_at_design_point["M_s1"] > 1
+        design_M_s1 = turbine.analysis_results_at_design_point["M_s1"]
+        # Give design_M_s1 precedence over turbine_type so repair uses the branch selected by analyse_turbine.
+        initial_stator_choked = (float(design_M_s1) > 1 if design_M_s1 is not None
+                                 else turbine_type == "supersonic_impulse")
         solution_branch = "CSUR" if initial_stator_choked else "USUR"
         # Calculate tangential blade speed u at the requested RPM and stored Euler radius.
         u = 2 * np.pi * RPM / 60 * turbine.R_Euler
@@ -1679,8 +1834,9 @@ class TurbineMap:
         admitted_annulus_area = turbine.admission_fraction * np.pi * (turbine.R_tip**2 - turbine.R_hub**2)
         critical_massflow_parameter = np.sqrt(gas.gamma / gas.R) * (2 / (gas.gamma + 1)) ** (
             (gas.gamma + 1) / (2 * (gas.gamma - 1)))
-        mdot_ch_stator = turbine.A_throat_stator * p_t0 / np.sqrt(t_t0) * critical_massflow_parameter
-        alpha_1 = turbine.analysis_results_at_design_point["alpha_1"]
+        mdot_ch_stator = (turbine.A_throat_stator * p_t0 / np.sqrt(t_t0) * critical_massflow_parameter
+                          if initial_stator_choked else None)
+        alpha_1 = turbine.alpha_1_metal
 
         # Try the predicted pressure first. Entropy reductions are initial-guess repairs; they do not cap losses.
         for pressure_estimate_multiplier in (1.0, 0.8, 1.2, 0.5, 2.0):

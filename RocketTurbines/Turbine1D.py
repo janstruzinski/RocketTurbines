@@ -125,8 +125,12 @@ class Turbine1D:
         # 3. Flow areas at stations 0, 1 and 2 are equal.
         # 4. Constant Euler diameter.
 
-        # Geometry stored in the object properties. Metal angles are not calculated by the code since they may depend
-        # on specific blade profiles - only flow angles are calculated. These are stored in dictionaries below.
+        # Geometry stored in the object properties. Sizing initializes metal angles from the design flow angles;
+        # blade shaping in SupersonicTurbine can subsequently update them. Flow angles are stored in the dictionaries below.
+        self.alpha_1_metal = None # Stator metal outlet angle, rad
+        self.beta_2_metal = None # Rotor metal outlet angle, rad
+        self.beta_1_metal = None # Rotor metal inlet angle, rad
+        self.beta_1_zero_incidence = None # Rotor inlet flow angle for zero incidence, rad
         self.D_hub = None   # Hub diameter, m
         self.D_tip = None   # Tip diameter, m
         self.D_mean = None  # Mean diameter, m
@@ -675,6 +679,11 @@ class Turbine1D:
         self.analysis_results_at_design_point = analysis_results
         self.blade_row_results_at_design_point = blade_row_results
         self.loss_model_results_at_design_point = loss_model_results
+        self.alpha_1_metal = analysis_results["alpha_1"]
+        self.beta_2_metal = blade_row_results["beta_2_blade"]
+        self.beta_1_metal = analysis_results["beta_1"]
+        # beta_1_zero_incidence is the reference angle to use for calculating flow incidence
+        self.beta_1_zero_incidence = analysis_results["beta_1"]
 
         # Calculate and assign remaining properties related to geometry
         self.D_hub, self.D_tip, self.D_mean, self.l_rotor, self.h_shroud, self.s_ax_shroud =\

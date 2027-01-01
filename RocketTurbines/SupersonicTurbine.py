@@ -59,7 +59,7 @@ class SupersonicTurbine:
          to account for the upstream turning section, which SupersonicStatorNozzle does not calculate. Default 1.
         :param bool print_user_warnings: Whether to emit this object's user warnings. Default True.
          Traupel extrapolation warnings are controlled separately by loss_model.warn_on_extrapolation.
-        :param bool symmetric_blades: Use the rotor inlet flow angle as the rotor outlet angle.
+        :param bool symmetric_blades: Mirror the rotor passage-entry angle at the outlet, including LE correction.
          Default False uses the blade-row outlet angle and enables LE/TE thickness matching by varying ideal outlet
          Mach number used for blade construction. The inlet and ideal outlet Mach numbers are supplied by the meanline
           design.
@@ -530,7 +530,7 @@ class SupersonicTurbine:
         # outlet angle. An independent residual, t_TE_rotor_residual, matches the assumed rotor TE thickness for
         # meanline analysis to the obtained t_TE_rotor.
 
-        # symmetric_blades uses -beta_1 as the shaping outlet angle; otherwise the blade-row outlet angle is used.
+        # Symmetric blades mirror the passage-entry angle, including LE correction; otherwise use the blade-row angle.
         # Stator and symmetric-rotor BL calculations are disabled. Nonsymmetric rotors use their corrected geometry
         # when BL is enabled and supplies that shape; otherwise use the uncorrected geometry. Aftermixing is disabled.
         # Nonsymmetric rotors match LE/TE circumferential thicknesses through varying ideal outlet Mach number used for
@@ -707,8 +707,19 @@ class SupersonicTurbine:
                            "inlet_total_pressure": results["p_t1"],
                            "leading_edge_thickness_over_total_pitch":
                                t_LE_rotor / turbine_meanline.p_rotor}
+        # Mirror the corrected passage-entry angle when a symmetric rotor uses LE correction.
+        if self.symmetric_blades and rotor_arguments.get("use_leading_edge_entry_correction", True):
+            _, rotor_inlet_angle_corrected = blading.calculate_leading_edge_entry_conditions(
+                inlet_relative_flow_mach=M_in,
+                inlet_relative_flow_angle=np.degrees(rotor_inlet_angle),
+                leading_edge_thickness_over_total_pitch=t_LE_rotor / turbine_meanline.p_rotor,
+                gamma=self.gas.gamma)
+            rotor_arguments["requested_outlet_relative_flow_angle"] = -rotor_inlet_angle_corrected
         # Construct rotor shape
         rotor_shape = blading.SupersonicRotorBlade(**rotor_arguments)
+        # Store the actual shaping angles while retaining the meanline zero-incidence reference.
+        turbine_meanline.beta_1_metal = np.radians(rotor_shape.real_inlet_relative_flow_angle)
+        turbine_meanline.beta_2_metal = np.radians(rotor_shape.ideal_outlet_relative_flow_angle)
         # Store the LE-correction setting used to construct the rotor.
         turbine_meanline.LE_correction_for_starting = rotor_shape.use_leading_edge_entry_correction
         # Record the outlet Mach actually used for rotor blade construction. In case of nonsymmetric blades, it can be

@@ -403,6 +403,20 @@ recalculates the losses and returns the differences between assumed and predicte
 
 `size_turbine(...)` updates the object and returns `None`. Geometry is available as `D_Euler`, `D_hub`, `D_tip`,
 `D_mean`, `l_stator`, `l_rotor`, `p_stator`, `p_rotor`, `c_stator`, `c_rotor`, `width_rotor`, `s_ax`, `s_r` and the shroud attributes.
+The following angle attributes start as `None` and are assigned after sizing. All are in radians, measured from the
+axial direction with the same signs as the flow angles:
+
+| Attribute | Meaning | Value after `size_turbine` |
+| --- | --- | --- |
+| `alpha_1_metal` | Stator metal outlet angle | `alpha_1` |
+| `beta_2_metal` | Rotor metal outlet angle | `beta_2_blade` |
+| `beta_1_metal` | Rotor metal inlet angle | `beta_1` |
+| `beta_1_zero_incidence` | Rotor inlet flow angle that gives zero incidence | `beta_1` |
+
+These attributes separate the blade geometry and incidence reference from the calculated flow results.
+`SupersonicTurbine` updates the rotor metal angles to those used for blade shaping, while retaining the meanline
+`beta_1_zero_incidence`. They can also be assigned directly when specifying a turbine manually.
+
 The result dictionaries are:
 
 - `analysis_results_at_design_point`: complete stage states, velocities, Mach and Reynolds numbers, flow angles,
@@ -1198,10 +1212,13 @@ outlet angle is `beta_2_blade` from the local blade-row solution, which excludes
 partial-admission losses. The blading library varies the ideal outlet Mach number at that fixed angle to match
 leading-edge and trailing-edge circumferential thicknesses. Any change in actual work or reaction caused by this
 geometry adjustment is outside the meanline calculation: `Turbine1D` keeps its calculated flow state.
-With `symmetric_blades=True`, the shaping outlet angle is `-beta_1`,
-and thickness matching is not automatically enabled. Equal and opposite shaping angles alone do not guarantee equal
-LE/TE thicknesses when the inlet and outlet Mach numbers differ. Mach numbers and angles in Turbine1D are not
-overwritten by the rotor geometry solve. SupersonicStatorNozzle uses `M_s1_ideal` and `alpha_1`.
+The returned meanline object's `beta_1_metal` is the actual passage-entry angle used for shaping, including the
+leading-edge correction when enabled. Its `beta_2_metal` is the actual shaping outlet angle. With
+`symmetric_blades=True`, the shaping outlet angle mirrors the passage-entry angle, so
+`beta_2_metal = -beta_1_metal`, including after leading-edge correction. Thickness matching is not automatically
+enabled for symmetric blades. Equal and opposite shaping angles alone do not guarantee equal LE/TE thicknesses
+when the inlet and outlet Mach numbers differ. The meanline flow results and `beta_1_zero_incidence` retain their
+sized values. SupersonicStatorNozzle uses `M_s1_ideal` and `alpha_1`.
 
 Goldman and Scullin's separation criterion (NASA TN D-4421, equations 36–40), implemented in
 `_calculate_separation_mach_limits`, gives a minimum
@@ -1596,8 +1613,39 @@ operation with a different `IdealGas` mixture from the one used for on-design si
 
 `analyse_turbine` takes `turbine`, `gas`, `loss_model`, `p_t0`, `t_t0`, `p_downstream`, `RPM` and
 `starting_limit_check`. Here `p_downstream` is the static pressure `p_2`. Shaft power and `mdot_total` are calculated
-outputs. The supplied `turbine` must contain the stored on-design results and throat geometry: `A_throat_stator`,
-`A_exit_stator` and `A_throat_rotor`. `SupersonicTurbine` can supply these attributes during coupling.
+outputs. The supplied `turbine` must contain the fixed geometry and angle attributes required by the flow and loss
+calculations. Throat geometry can be omitted for preliminary analysis under the assumptions below.
+
+Both `analyse_turbine` and `sweep_over_Tt0_PR_RPM` accept `turbine_type=None` by default. When the stored design
+`M_s1` is available, it determines the type: values greater than one select a supersonic impulse turbine, and other
+finite values select a subsonic turbine. The supplied `turbine_type` is ignored in that case and no mismatch warning
+is issued. Set `turbine_type="subsonic"` or `turbine_type="supersonic_impulse"` when
+design `M_s1` is `None`; an explicit `turbine_type` is required in that case.
+
+| Turbine type and throat geometry | Branch treatment |
+| --- | --- |
+| Subsonic, both `A_throat_stator` and `A_throat_rotor` are `None` | Solve only `USUR`; assume both rows remain unchoked. No branch checks or stator exit area are required. |
+| Subsonic, both throat areas supplied | Start with `USUR` and check both rows. `A_exit_stator` is also required. |
+| Supersonic impulse, `A_throat_rotor` is `None` | Start with `CSUR`, retain an unchoked rotor, and check the stator. The stator can switch between choked and unchoked branches. |
+| Supersonic impulse, rotor throat supplied | Start with `CSUR` and check both rows. |
+
+Supersonic impulse turbines always require `A_throat_stator` and `A_exit_stator`. Subsonic turbines must supply
+both throat areas or omit both. Areas used for choking checks must be finite and positive.
+`SupersonicTurbine` supplies the throat and nozzle exit geometry during coupling. When a row's throat is omitted,
+the returned choking flag records its assumed state, but calculations do not verify that choking assumption.
+
+The flow calculation uses `alpha_1_metal` at the stator outlet, `beta_2_metal` at the rotor blade-row outlet before
+additional losses, and `beta_1_zero_incidence` as the reference for incidence calculations (as LE may modify 
+`beta_1_zero_incidence` to be different from `beta_1_metal` for optimal rotor flow entry). 
+If the stored design `beta_2` is `None`, the initial mixed-out relative
+tangential direction comes from `beta_2_metal`. If `psi_ss_ideal_design` is `None`, the loss model receives the
+current operating point's calculated `psi_ss_ideal` as its reference.
+
+For a manually specified turbine whose design-result dictionaries contain only `None`, assign the geometry and
+angle attributes and pass `turbine_type` and an explicit initial guess. This is named `initial_solution` in point
+analysis and `initial_solution_at_anchor_point` in sweeps. It contains `p_1` in Pa and three entropy-rise estimates
+in J/(kg K). Sweeps also require `anchor_Tt0_PR_RPM`, as described below. These inputs allow calculation without
+stored design flow results.
 
 The solution vector contains inter-row pressure and three entropy rises:
 
@@ -1630,8 +1678,8 @@ Off-design analysis logic diagram:
    |      x = [p_1, delta_s_stator, delta_s_rotor, delta_s_rotor_additional]
    |      Prepare solution scales, bounds and result dictionaries
    |
-   +--> Select initial_solution_branch from the stored on-design M_s1
-   |      M_s1 > 1 --> CSUR; otherwise --> USUR
+   +--> Select initial_solution_branch from the stored on-design M_s1, or turbine_type if unavailable
+   |      Supersonic impulse --> CSUR; subsonic --> USUR
    |      C/U = choked/unchoked; S/R = stator/rotor
    |
    +--> __solve_solution_branch(initial_solution_branch, initial_solution, ...)
@@ -1665,10 +1713,11 @@ Off-design analysis logic diagram:
    |      +--> Return converged solution vector x
    |
    +--> __calculate_new_state(solution, ...) --> flow, blade-row and loss result dictionaries
-   +--> Set C_rotor: calculate_starting_flow_reduction for supersonic geometry; otherwise zero
+   +--> Set C_rotor: supersonic rotor throat present --> calculate_starting_flow_reduction; otherwise zero
    |
    +--> __check_solution_branch ----------------------------------------------------+
-   |      Check choking assumptions on the converged state                         |
+   |      Skip checks for subsonic geometry with both throats omitted              |
+   |      Otherwise check the stator and, when its throat is supplied, the rotor    |
    |        +--> Stator: critical back pressure and choked massflow                 |
    |        +--> Rotor: choked massflow with C_rotor and throat entropy fraction    |
    |      Assumptions satisfied?                                                   |
@@ -1728,8 +1777,8 @@ K_\star=\sqrt{\frac{\gamma}{R}}
 \left(\frac{2}{\gamma+1}\right)^{\frac{\gamma+1}{2(\gamma-1)}}.
 ```
 
-`alpha_1_reference` is the stored on-design `alpha_1`, and `beta_2_blade_reference` is the stored on-design
-`beta_2_blade`. The throat areas `A_throat_stator` and `A_throat_rotor` already include partial admission.
+`alpha_1_reference` is `turbine.alpha_1_metal`, and `beta_2_blade_reference` is `turbine.beta_2_metal`.
+The throat areas `A_throat_stator` and `A_throat_rotor` already include partial admission.
 
 ##### Station 1 and the stator branch
 
@@ -1783,7 +1832,8 @@ p_{tr1}=p_1\left(\frac{T_{tr1}}{T_1}\right)^{c_p/R}.
 ```
 
 The incidence supplied to `TraupelLossModel` is
-`incidence = design_analysis_results["beta_1"] - beta_1`, following Traupel's angle convention.
+`incidence = turbine.beta_1_zero_incidence - beta_1`, following Traupel's angle convention. The zero-incidence
+reference can differ from `beta_1_metal` when blade shaping applies a leading-edge correction for optimal flow entry.
 
 ##### Next pressure estimate from the rotor branch
 
@@ -1893,8 +1943,9 @@ w_{2,x}=\frac{\dot m}{A_{\mathrm{flow}}\rho_2},\qquad
 |w_{2,\theta}|=\sqrt{w_2^2-w_{2,x}^2}.
 ```
 
-The initial sign of `w_2_tangential` is taken from the stored on-design `beta_2`. The loss calculation in the next subsection
-checks that sign against the work loss due to `delta_s_rotor_additional`. For the selected sign,
+The initial sign of `w_2_tangential` is taken from the stored on-design `beta_2`, or from `beta_2_metal` if that design
+flow angle is `None`. The loss calculation in the next subsection checks that sign against the work loss due to
+`delta_s_rotor_additional`. For the selected sign,
 the absolute velocity and both angles are
 
 ```math
@@ -1930,8 +1981,9 @@ mixed-out relative tangential direction from the work balance:
 w_{2,\theta,\mathrm{required}}=
 w_{2,\mathrm{blade},\theta}+\frac{L_{\mathrm{additional}}}{u}.
 ```
-
-If its sign differs from `w_2_tangential`, `__calculate_new_state` reverses `w_2_tangential` and recalculates the
+Consequently, sign of `beta_2` may be different from the sign of `beta_2_blade`. This is a required approach to ensure
+that velocity triangle is consistent with the losses returned by the Traupel model, especially at very strong off-design
+conditions. If its sign differs from `w_2_tangential`, `__calculate_new_state` reverses `w_2_tangential` and recalculates the
 absolute outlet state and entropy estimates through `TraupelLossModel.calculate_entropy_increase`. Only the sign of
 this required `w_2_tangential` is changed here; its magnitude remains fixed by rothalpy and continuity.
 
@@ -1950,8 +2002,12 @@ describe the current trial flow, while $`F(\mathbf{x})`$ contains the updated pr
 
 #### Solution branches
 
-`analyse_turbine` first solves `CSUR` if the stored on-design `M_s1 > 1`, or `USUR` otherwise.
-After convergence, `__check_solution_branch` accepts the branch if both choking checks agree with its assumptions.
+`analyse_turbine` first solves `CSUR` for a supersonic impulse turbine, or `USUR` for a subsonic turbine, using design
+`M_s1` when available and the explicit `turbine_type` otherwise. If both throats are omitted for a subsonic turbine,
+this first converged solution is accepted without branch checks. If only the rotor throat is omitted for a
+supersonic impulse turbine, the rotor remains unchoked and only `CSUR` and `USUR` can be tried.
+Where throat geometry is available, `__check_solution_branch` accepts the branch if the applicable choking checks
+agree with its assumptions.
 Otherwise, it changes the stator state first if the stator check fails; if only the rotor check fails, it changes
 the rotor state. For each selected stator branch, the unchoked rotor is solved and checked before the choked rotor.
 Previously tried combinations are never retried. If the selected next branch was already tried, the algorithm
@@ -1994,7 +2050,8 @@ p_1\leq p_{\mathrm{cr},e}(1+\varepsilon)
 Otherwise, `stator_choked=False`. The second condition rejects an assumed unchoked stator whose calculated
 massflow exceeds its choked massflow.
 
-For the rotor, `__check_solution_branch` recalculates `T_tr1` and `p_tr1` from the converged station 1 state:
+When the rotor throat is supplied, `__check_solution_branch` recalculates `T_tr1` and `p_tr1` from the converged
+station 1 state:
 
 ```math
 T_{tr1}=T_1+\frac{w_1^2}{2c_p},\qquad
@@ -2012,9 +2069,9 @@ It then calculates `mdot_ch_rotor` and the `rotor_choked` flag:
 ```
 
 These comparisons include incipient choking in the choked classification, allowing numerical uncertainty through
-`branch_tolerance`. `__check_solution_branch` accepts the solution only when `stator_choked` agrees with
-`solution_branch[0]` and `rotor_choked` agrees with `solution_branch[2]`; otherwise it selects the next branch
-using the order described at the start of this subsection.
+`branch_tolerance`. Where checked, `stator_choked` must agree with `solution_branch[0]` and `rotor_choked` must agree
+with `solution_branch[2]`; otherwise the next branch is selected using the order described at the start of this
+subsection. Omitting the rotor throat also skips its capacity correction calculation and leaves `C_rotor=0`.
 
 #### Rotor starting diagnostic
 
@@ -2028,7 +2085,8 @@ overrides it. The passage massflow convention and `M_r1_ref_start` follow that c
 returns the starting flag and limit. `analysis_results` stores `started_turbine`, `M_r1_max_start`, `M_r1_ref_start`
 and the surface Mach numbers. Starting is diagnostic only: a flagged unstarted point retains its meanline solution;
 no normal shock is applied. Skipped checks leave starting fields as `None`. Failed checks also set
-`starting_analysis_message` without invalidating the converged meanline solution.
+`starting_analysis_message` without invalidating the converged meanline solution. A preliminary supersonic design
+without rotor surface radii can still converge; requested starting check flag reports that those radii are missing.
 
 #### Sweeps, stored results and plotting
 
@@ -2038,8 +2096,31 @@ no normal shock is applied. Skipped checks leave starting fields as `None`. Fail
 p_{t0}=\mathrm{PR}\,p_{\mathrm{downstream}},\qquad p_2=p_{\mathrm{downstream}}=\mathrm{constant}.
 ```
 
-For each `t_t0`, the main sweep starts at the sampled RPM and PR nearest the on-design point. It sweeps PR in both
-directions and moves to new RPM curves at the design PR. `ThreadPoolExecutor` runs these jobs in parallel;
+When the on-design conditions and solution estimates are available, the sweep always selects the stored
+`(T_t0, p_t0/p_2, RPM)` to find the closes operating point in the grid, the anchor point, and uses the stored design-point
+results as the initial solution. Both `anchor_Tt0_PR_RPM` and `initial_solution_at_anchor_point` are ignored in that
+case, even if supplied. Availability means that none of the required design conditions or four solution estimates is
+`None`. The design point need not lie on the requested grid: it is solved at its exact coordinates, then the grid sweep
+starts at the nearest sampled RPM and PR. The returned arrays contain only the requested grid.
+
+Without a complete on-design point, both `anchor_Tt0_PR_RPM` and `initial_solution_at_anchor_point` are required;
+omitting either raises `ValueError`. The supplied anchor's temperature and speed must be finite and positive,
+and its total-to-static PR must exceed one. Each coordinate must equal a value in its corresponding
+`t_t0_array`, `PR_array` or `RPM_array`; a required user-supplied off-grid anchor raises `ValueError`.
+The anchor is solved before any other grid point and reused whenever that exact point is requested.
+If the anchor does not converge, the method raises `RuntimeError`.
+
+`initial_solution_at_anchor_point` supplies the initial guess
+`[p_1, delta_s_stator, delta_s_rotor, delta_s_rotor_additional]` at a required user-supplied anchor point. For an available
+design point analysis results, the stored entropy estimates are always used and design `p_1` is scaled by the
+anchor point to design point inlet total pressure ratio if `p_downstream` differs. Both optional inputs default to `None`.
+A turbine with all-`None` design results therefore needs `turbine_type`, `anchor_Tt0_PR_RPM` and
+`initial_solution_at_anchor_point`. The supplied turbine type, anchor and guess are not modified. The same 
+`turbine_type` is used during initial-guess repair and every worker's point analysis.
+
+For each requested temperature, processed in increasing order, the grid sweep starts at the sampled RPM and PR
+nearest to the design point (if it exists) or at the anchor point if given explicitly. It proceeds along PR in both
+directions and moves to new RPM curves at that sampled PR. `ThreadPoolExecutor` runs these jobs in parallel;
 `get_worker_models` supplies private copies of `turbine`, `gas` and `loss_model` for each thread.
 `no_threads=None` uses the available logical CPUs.
 
@@ -2060,7 +2141,11 @@ Sweep logic diagram:
    |      Invalid sweep settings --> raise ValueError
    +--> Create T_t0, RPM, PR and operating-point result grids
    |      p_t0 = PR*p_downstream; p_2 = p_downstream throughout the sweep
-   |      Select sampled anchor RPM and PR nearest to the on-design point
+   |      Design point available --> use its coordinates and estimates; ignore both anchor inputs
+   |      Otherwise --> require on-grid anchor_Tt0_PR_RPM and initial_solution_at_anchor_point
+   |      Start the requested grid at the sampled RPM and PR nearest to the anchor
+   +--> Solve the exact anchor using design estimates when available, or the required supplied guess
+   |      Failure --> raise RuntimeError; convergence --> retain anchor as an initial-guess source
    +--> Create ThreadPoolExecutor; get_worker_models supplies private model copies once per thread
    |      get_worker_models --> (turbine, gas, loss_model) for that executing thread
    |
@@ -2068,7 +2153,7 @@ Sweep logic diagram:
    |      Create shared cache of converged (RPM, PR) results                               |
    |      |                                                                                |
    |      +--> solve_requested_grid_point(anchor_RPM_index, anchor_PR_index)                |
-   |      |      Solve the anchor point using the operating-point procedure below           |
+   |      |      Solve the nearest grid point, or reuse the exact anchor if it matches      |
    |      |                                                                                |
    |      +--> submit_sweep_job: schedule four continuation directions in the thread pool   |
    |      |      +--> sweep_PR_from_anchor(..., -1): decrease PR at anchor RPM               |
@@ -2088,7 +2173,7 @@ Sweep logic diagram:
    |      |        +--> Otherwise select nearby converged sources                           |
    |      |        |      Prefer the same RPM curve; also use nearby RPM/PR lines           |
    |      |        |      calculate_grid_step_distance --> normalized squared distance      |
-   |      |        |      Previous-temperature result or on-design result can supply a guess|
+   |      |        |      Previous-temperature result or exact anchor can supply a guess    |
    |      |        +--> try_operating_point(target, source, source_results, ...)             |
    |      |        |      +--> __predict_initial_solution --> estimated solution vector      |
    |      |        |      |      Interpolate when points bracket the target                 |
@@ -2160,10 +2245,14 @@ analysis_results, blade_row_results, loss_model_results = turbine_map.analyse_tu
     p_t0=design["p_t0"], t_t0=design["T_t0"], p_downstream=design["p_2"], RPM=0.9*design["RPM"],
     starting_limit_check=True, LE_correction_for_starting=None, entropy_fraction_at_rotor_throat=0.)
 
+PR_values = np.arange(1.5, 20.5, 0.5)
+RPM_values = np.arange(10e3, 40e3 + 500, 500)
 sweep_results = turbine_map.sweep_over_Tt0_PR_RPM(
     turbine=stage, gas=gas, loss_model=loss_model, t_t0_array=[900.],
-    PR_array=np.arange(1.5, 20.5, 0.5), RPM_array=np.arange(10e3, 40e3 + 500, 500),
+    PR_array=PR_values, RPM_array=RPM_values,
     p_downstream=design["p_2"], starting_limit_check=True, no_threads=None,
+    anchor_Tt0_PR_RPM=None,
+    initial_solution_at_anchor_point=None,
     LE_correction_for_starting=None, entropy_fraction_at_rotor_throat=0.)
 turbine_map.plot_turbine_map(
     sweep_results=sweep_results, eta_type="eta_tt", plot_unstarted_regions=True,
